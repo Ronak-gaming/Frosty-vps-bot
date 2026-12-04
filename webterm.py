@@ -13,10 +13,12 @@ import os
 import pty
 import secrets
 import signal
+import socket
 import struct
 import termios
 import time
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
@@ -33,13 +35,41 @@ TOKENS: Dict[str, Dict[str, Any]] = {}
 BOT_INFO: Callable[[], Dict[str, str]] = lambda: {"name": "Apex Hosting", "id": "0"}
 
 
-def create_link(owner_id: int, vps: Dict[str, Any], bot_name: str) -> str:
+class ConsoleURLUnavailable(Exception):
+    pass
+
+
+async def console_url_error(base: str) -> str:
+    try:
+        url = urlsplit(base)
+        host = url.hostname
+        if (url.scheme not in {"http", "https"} or not host or url.username is not None
+                or url.query or url.fragment or any(char.isspace() for char in base)):
+            return "Use a valid HTTP or HTTPS console base URL."
+        await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, url.port, type=socket.SOCK_STREAM),
+            timeout=5,
+        )
+    except ValueError:
+        return "Use a valid HTTP or HTTPS console base URL."
+    except socket.gaierror:
+        return f"Console hostname `{host}` could not be resolved. Check its DNS record or update it with `/admin seturl`."
+    except asyncio.TimeoutError:
+        return f"DNS lookup timed out for `{host}`. Try again or ask an admin to check DNS."
+    return ""
+
+
+async def create_link(owner_id: int, vps: Dict[str, Any], bot_name: str) -> str:
+    base = web_base_url()
+    error = await console_url_error(base)
+    if error:
+        raise ConsoleURLUnavailable(error)
     _purge()
     token = secrets.token_urlsafe(32)
     TOKENS[token] = {
         "owner": owner_id, "vps": vps, "bot_name": bot_name, "expires": time.time() + WEB_TOKEN_TTL,
     }
-    return f"{web_base_url()}/t/{token}"
+    return f"{base}/t/{token}"
 
 
 def _purge() -> None:

@@ -22,7 +22,11 @@ The *link itself* must be reachable from the user's browser:
 | Public IP | works out of the box (`http://IP:8765`) — open port 8765 |
 | Private IP / behind NAT | set `WEB_BASE_URL` to a **Cloudflare Tunnel** hostname → `http://localhost:8765` (recommended, gives HTTPS) |
 | LAN / VPN only | works as-is; link uses the LAN IP |
-Run `/admin webterm` to see what the bot detected.
+Run `/admin webterm` to see the active URL and DNS check. If the browser reports
+`ERR_NAME_NOT_RESOLVED`, publish the configured hostname in the domain's authoritative
+DNS zone and route it to the bot. With Cloudflare Tunnel, add the hostname as a public
+application route with origin `http://localhost:8765` (or your configured `WEB_PORT`).
+Use `/admin seturl https://your-hostname` if the public hostname changed.
 
 ## Commands (all slash commands; `!` works if ENABLE_MESSAGE_CONTENT=1)
 **Users:** `/help` `/plans` `/buy` `/myvps` `/console` `/sshx` `/credits` `/daily` `/pay` `/leaderboard` `/ping` `/about`

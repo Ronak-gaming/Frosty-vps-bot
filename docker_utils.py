@@ -423,23 +423,60 @@ async def reset_password(node: str, name: str) -> Tuple[bool, str]:
 async def get_sshx(node: str, name: str) -> Tuple[bool, str]:
     if not ENABLE_SSHX:
         return False, "SSHX is disabled by the administrator."
+    rc, _, err = await run(node, ["docker", "start", name], timeout=30)
+    if rc:
+        return False, clean_text(err)[:350] or "Could not start the container."
+
     script = r"""
-export PATH=$PATH:/usr/local/bin:/root/.local/bin
-command -v sshx >/dev/null 2>&1 || { apt-get update -y >/dev/null 2>&1; apt-get install -y --no-install-recommends curl ca-certificates >/dev/null 2>&1; curl -fsSL https://sshx.io/get | sh >/dev/null 2>&1; }
-pkill -f '^sshx' 2>/dev/null; rm -f /tmp/sshx.log
-SHELL=/bin/bash nohup sshx --quiet >/tmp/sshx.log 2>&1 &
-for i in $(seq 1 12); do
-  sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/sshx.log 2>/dev/null | grep -oE 'https://sshx\.io/s/[A-Za-z0-9_#/-]+' | head -n1 && exit 0
+export PATH="$PATH:/usr/local/bin:/root/.local/bin"
+umask 077
+work=$(mktemp -d) || exit 1
+trap 'rm -rf "$work"' EXIT
+if ! command -v sshx >/dev/null 2>&1; then
+  if ! command -v curl >/dev/null 2>&1 || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    if ! timeout 60 bash -c 'apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates' >"$work/setup.log" 2>&1; then
+      echo "Unable to install curl and CA certificates inside the container." >&2
+      tail -n 3 "$work/setup.log" >&2
+      exit 1
+    fi
+  fi
+  curl -fsSL --max-time 20 https://sshx.io/get -o "$work/install.sh" &&
+    timeout 45 sh "$work/install.sh" >"$work/setup.log" 2>&1 &&
+    command -v sshx >/dev/null 2>&1 || {
+      echo "SSHX installation failed inside the container." >&2
+      if [ -f "$work/setup.log" ]; then tail -n 4 "$work/setup.log" >&2; fi
+      exit 1
+    }
+fi
+pkill -x sshx 2>/dev/null
+SHELL=/bin/bash nohup sshx --quiet </dev/null >"$work/sshx.log" 2>&1 &
+pid=$!
+for ((i=0; i<30; i++)); do
+  link=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$work/sshx.log" |
+    grep -m 1 -oE 'https://sshx\.io/s/[^[:space:]]+')
+  if [ -n "$link" ] && kill -0 "$pid" 2>/dev/null; then
+    printf '%s\n' "$link"
+    exit 0
+  fi
+  kill -0 "$pid" 2>/dev/null || break
   sleep 1
 done
+if kill -0 "$pid" 2>/dev/null; then
+  kill "$pid" 2>/dev/null
+  echo "SSHX did not return a link within 30 seconds." >&2
+else
+  echo "SSHX exited before opening a session." >&2
+fi
+tail -n 5 "$work/sshx.log" >&2
 exit 1
 """
-    await run(node, ["docker", "start", name], timeout=30)
-    rc, out, err = await run(node, ["docker", "exec", name, "bash", "-c", script], timeout=60)
-    m = re.search(r"https://sshx\.io/s/\S+", _ANSI.sub("", out))
-    if m:
-        return True, m.group(0)
-    return False, err or "Could not create an SSHX link (does the container have internet access?)"
+    rc, out, err = await run(node, ["docker", "exec", name, "bash", "-c", script], timeout=165)
+    link_pattern = r"https://sshx\.io/s/[^\s`<>]+"
+    link = re.fullmatch(link_pattern, clean_text(out))
+    if rc == 0 and link:
+        return True, link.group(0)
+    detail = re.sub(link_pattern, "[session link omitted]", clean_text(err))
+    return False, detail[:450] or "SSHX did not return a valid session link."
 
 
 def console_argv(vps: Dict[str, Any]) -> List[str]:

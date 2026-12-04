@@ -105,7 +105,10 @@ class VPSButton(discord.ui.DynamicItem[discord.ui.Button], template=r"vps:(?P<ac
                 ok, msg = await du.power(node, name, "start")
                 if not ok:
                     return await interaction.followup.send(f"❌ Container is not running and could not be started: `{msg}`", ephemeral=True)
-            url = webterm.create_link(interaction.user.id, v, interaction.client.user.name)
+            try:
+                url = await webterm.create_link(interaction.user.id, v, interaction.client.user.name)
+            except webterm.ConsoleURLUnavailable as error:
+                return await interaction.followup.send(f"❌ {error}", ephemeral=True)
             hint = webterm.link_hint()
             await interaction.followup.send(
                 f"🖥️ **Web console for `{name}`** — [open terminal]({url})\n"

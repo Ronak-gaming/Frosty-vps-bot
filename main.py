@@ -262,7 +262,10 @@ class UserCog(commands.Cog, name="VPS"):
                 ok, msg = await du.power(v["node"], v["container_name"], "start")
                 if not ok:
                     return await ctx.send(f"❌ Could not start the container: `{msg}`", ephemeral=True)
-            url = webterm.create_link(ctx.author.id, v, self.bot.user.name)
+            try:
+                url = await webterm.create_link(ctx.author.id, v, self.bot.user.name)
+            except webterm.ConsoleURLUnavailable as error:
+                return await ctx.send(f"❌ {error}", ephemeral=True)
             return await ctx.send(f"🖥️ **Web console for `{v['container_name']}`** — [open terminal]({url})\n"
                                   f"Single-use, expires in 10 minutes.\n{webterm.link_hint()}", ephemeral=True)
         ok, res = await du.get_sshx(v["node"], v["container_name"])
@@ -381,17 +384,24 @@ class AdminCog(commands.Cog, name="Admin"):
     @app_commands.describe(url="e.g. https://term.example.com (Cloudflare Tunnel -> http://localhost:8765)")
     async def seturl(self, ctx: commands.Context, url: Optional[str] = None):
         url = (url or "").strip().rstrip("/")
-        if url and not url.startswith(("http://", "https://")):
-            return await ctx.send("❌ URL must start with `http://` or `https://`.", ephemeral=True)
+        if url:
+            await ctx.defer(ephemeral=True)
+            error = await webterm.console_url_error(url)
+            if error:
+                return await ctx.send(f"❌ {error}", ephemeral=True)
         storage.set_meta("web_base_url", url)
         await ctx.send(f"✅ Console links now use `{web_base_url()}`." if url else f"♻️ Reset. Console links now use `{web_base_url()}`.", ephemeral=True)
 
     @admin.command(name="webterm", description="Web terminal & pairing diagnostics")
     @is_admin_check()
     async def webterm_cmd(self, ctx: commands.Context):
+        await ctx.defer(ephemeral=True)
         ip = resolve_server_ip()
         e = discord.Embed(title="🖥️ Web Terminal / Pairing", color=views.BLUE)
         e.add_field(name="Link base URL", value=f"`{web_base_url()}` (source: {web_base_url_source()})", inline=False)
+        dns_error = await webterm.console_url_error(web_base_url())
+        if dns_error:
+            e.add_field(name="Console URL check", value=dns_error, inline=False)
         e.add_field(name="Server IP", value=f"`{ip}` ({'private' if is_private_ip(ip) else 'public'})", inline=True)
         e.add_field(name="Port", value=f"`{WEB_PORT}`", inline=True)
         e.add_field(name="Server", value="🟢 running" if self.bot.web_runner else f"🔴 `{self.bot.web_error}`", inline=True)
