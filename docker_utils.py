@@ -420,63 +420,57 @@ async def reset_password(node: str, name: str) -> Tuple[bool, str]:
     return True, new
 
 
+SSHX_SCRIPT = r"""
+export PATH=$PATH:/usr/local/bin:/root/.local/bin
+LOG=/tmp/sshx.log; INST=/tmp/sshx_install.log
+# 1) can this container reach sshx.io at all?
+if ! curl -sS -m 10 -o /dev/null https://sshx.io 2>/tmp/sshx_net.log; then
+  echo "ERR:NET:$(tr '\n' ' ' </tmp/sshx_net.log | cut -c1-220)"; exit 3
+fi
+# 2) install the client if needed
+if ! command -v sshx >/dev/null 2>&1; then
+  command -v curl >/dev/null 2>&1 || { apt-get update -y >/dev/null 2>&1; apt-get install -y --no-install-recommends curl ca-certificates tar gzip >/dev/null 2>&1; }
+  curl -fsSL -m 60 https://sshx.io/get -o /tmp/sshx_get.sh >"$INST" 2>&1 && sh /tmp/sshx_get.sh >>"$INST" 2>&1
+  command -v sshx >/dev/null 2>&1 || { echo "ERR:INSTALL:$(tail -n 3 "$INST" | tr '\n' ' ' | cut -c1-250)"; exit 4; }
+fi
+# 3) start it and wait for the link (NOTE: capture into a variable — `pipeline && exit 0` would exit on an EMPTY result)
+pkill -x sshx 2>/dev/null; rm -f "$LOG"
+SHELL=/bin/bash nohup sshx --quiet >"$LOG" 2>&1 &
+for i in $(seq 1 30); do
+  url="$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$LOG" 2>/dev/null | grep -oE 'https://sshx\.io/s/[A-Za-z0-9_#/-]+' | head -n1)"
+  if [ -n "$url" ]; then echo "URL:$url"; exit 0; fi
+  if ! pgrep -x sshx >/dev/null 2>&1; then echo "ERR:RUN:$(tail -n 3 "$LOG" | tr '\n' ' ' | cut -c1-250)"; exit 5; fi
+  sleep 1
+done
+echo "ERR:TIMEOUT:$(tail -n 3 "$LOG" | tr '\n' ' ' | cut -c1-250)"; exit 6
+"""
+
+
+def parse_sshx_output(out: str, err: str = "") -> Tuple[bool, str]:
+    """Turns the SSHX script output into (ok, link-or-explanation)."""
+    out = _ANSI.sub("", out or "")
+    m = re.search(r"^URL:(https://sshx\.io/s/\S+)", out, re.M)
+    if m:
+        return True, m.group(1)
+    m = re.search(r"^ERR:(NET|INSTALL|RUN|TIMEOUT):(.*)$", out, re.M)
+    if m:
+        kind, detail = m.group(1), m.group(2).strip()
+        text = {
+            "NET": "This VPS cannot reach sshx.io (DNS or outbound firewall on the node). Check the node's internet/DNS",
+            "INSTALL": "Could not install the SSHX client",
+            "RUN": "SSHX started but exited immediately",
+            "TIMEOUT": "SSHX did not produce a link within 30 seconds",
+        }[kind]
+        return False, f"{text}{(': ' + detail) if detail else ''}"
+    return False, (err or out.strip() or "SSHX script produced no output")[:300]
+
+
 async def get_sshx(node: str, name: str) -> Tuple[bool, str]:
     if not ENABLE_SSHX:
         return False, "SSHX is disabled by the administrator."
-    rc, _, err = await run(node, ["docker", "start", name], timeout=30)
-    if rc:
-        return False, clean_text(err)[:350] or "Could not start the container."
-
-    script = r"""
-export PATH="$PATH:/usr/local/bin:/root/.local/bin"
-umask 077
-work=$(mktemp -d) || exit 1
-trap 'rm -rf "$work"' EXIT
-if ! command -v sshx >/dev/null 2>&1; then
-  if ! command -v curl >/dev/null 2>&1 || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-    if ! timeout 60 bash -c 'apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates' >"$work/setup.log" 2>&1; then
-      echo "Unable to install curl and CA certificates inside the container." >&2
-      tail -n 3 "$work/setup.log" >&2
-      exit 1
-    fi
-  fi
-  curl -fsSL --max-time 20 https://sshx.io/get -o "$work/install.sh" &&
-    timeout 45 sh "$work/install.sh" >"$work/setup.log" 2>&1 &&
-    command -v sshx >/dev/null 2>&1 || {
-      echo "SSHX installation failed inside the container." >&2
-      if [ -f "$work/setup.log" ]; then tail -n 4 "$work/setup.log" >&2; fi
-      exit 1
-    }
-fi
-pkill -x sshx 2>/dev/null
-SHELL=/bin/bash nohup sshx --quiet </dev/null >"$work/sshx.log" 2>&1 &
-pid=$!
-for ((i=0; i<30; i++)); do
-  link=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$work/sshx.log" |
-    grep -m 1 -oE 'https://sshx\.io/s/[^[:space:]]+')
-  if [ -n "$link" ] && kill -0 "$pid" 2>/dev/null; then
-    printf '%s\n' "$link"
-    exit 0
-  fi
-  kill -0 "$pid" 2>/dev/null || break
-  sleep 1
-done
-if kill -0 "$pid" 2>/dev/null; then
-  kill "$pid" 2>/dev/null
-  echo "SSHX did not return a link within 30 seconds." >&2
-else
-  echo "SSHX exited before opening a session." >&2
-fi
-tail -n 5 "$work/sshx.log" >&2
-exit 1
-"""
-    rc, out, err = await run(node, ["docker", "exec", name, "bash", "-c", script], timeout=165)
-    link_pattern = r"https://sshx\.io/s/[^\s`<>]+"
-    link = re.fullmatch(link_pattern, clean_text(out))
-    if rc == 0 and link:
-        return True, link.group(0)
-    detail = re.sub(link_pattern, "[session link omitted]", clean_text(err))
-    return False, detail[:450] or "SSHX did not return a valid session link."
+    await run(node, ["docker", "start", name], timeout=30)
+    rc, out, err = await run(node, ["docker", "exec", name, "bash", "-c", SSHX_SCRIPT], timeout=120)
+    return parse_sshx_output(out, err)
 
 
 def console_argv(vps: Dict[str, Any]) -> List[str]:
