@@ -6,6 +6,7 @@ so it needs no container SSH port, no password and works on private/NAT'd IPv4 a
 from __future__ import annotations
 
 import asyncio
+import socket
 import fcntl
 import hmac
 import json
@@ -13,12 +14,10 @@ import os
 import pty
 import secrets
 import signal
-import socket
 import struct
 import termios
 import time
-from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlsplit
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from aiohttp import WSMsgType, web
 
@@ -35,41 +34,67 @@ TOKENS: Dict[str, Dict[str, Any]] = {}
 BOT_INFO: Callable[[], Dict[str, str]] = lambda: {"name": "Apex Hosting", "id": "0"}
 
 
-class ConsoleURLUnavailable(Exception):
-    pass
-
-
-async def console_url_error(base: str) -> str:
-    try:
-        url = urlsplit(base)
-        host = url.hostname
-        if (url.scheme not in {"http", "https"} or not host or url.username is not None
-                or url.query or url.fragment or any(char.isspace() for char in base)):
-            return "Use a valid HTTP or HTTPS console base URL."
-        await asyncio.wait_for(
-            asyncio.get_running_loop().getaddrinfo(host, url.port, type=socket.SOCK_STREAM),
-            timeout=5,
-        )
-    except ValueError:
-        return "Use a valid HTTP or HTTPS console base URL."
-    except socket.gaierror:
-        return f"Console hostname `{host}` could not be resolved. Check its DNS record or update it with `/admin seturl`."
-    except asyncio.TimeoutError:
-        return f"DNS lookup timed out for `{host}`. Try again or ask an admin to check DNS."
-    return ""
-
-
-async def create_link(owner_id: int, vps: Dict[str, Any], bot_name: str) -> str:
-    base = web_base_url()
-    error = await console_url_error(base)
-    if error:
-        raise ConsoleURLUnavailable(error)
+def create_link(owner_id: int, vps: Dict[str, Any], bot_name: str, base: Optional[str] = None) -> str:
     _purge()
     token = secrets.token_urlsafe(32)
     TOKENS[token] = {
         "owner": owner_id, "vps": vps, "bot_name": bot_name, "expires": time.time() + WEB_TOKEN_TTL,
     }
-    return f"{base}/t/{token}"
+    return f"{(base or web_base_url()).rstrip('/')}/t/{token}"
+
+
+_URL_CHECK: Dict[str, Any] = {"at": 0.0, "base": "", "res": None}
+
+
+async def check_base_url(force: bool = False) -> Dict[str, Any]:
+    """DNS + HTTP check of the console base URL, as seen from the bot host (cached for 60 s)."""
+    base = web_base_url()
+    if not force and _URL_CHECK["base"] == base and time.time() - _URL_CHECK["at"] < 60 and _URL_CHECK["res"]:
+        return _URL_CHECK["res"]
+    host = base.split("://", 1)[-1].split("/")[0].split(":")[0]
+    res: Dict[str, Any] = {"url": base, "host": host, "dns": True, "http": None, "error": ""}
+    try:
+        socket.inet_aton(host)  # a literal IPv4 needs no DNS
+    except OSError:
+        try:
+            await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, None), 6)
+        except Exception as e:
+            res["dns"] = False
+            res["error"] = f"DNS lookup for {host} failed ({type(e).__name__})"
+    if res["dns"]:
+        try:
+            import aiohttp
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as s:
+                async with s.get(base.rstrip("/") + "/health") as r:
+                    res["http"] = r.status
+                    if r.status != 200:
+                        res["error"] = f"{base}/health answered HTTP {r.status} (tunnel/proxy not forwarding to this bot?)"
+        except Exception as e:
+            res["http"] = None
+            res["error"] = f"Could not open {base}/health ({type(e).__name__}: {str(e)[:80]})"
+    _URL_CHECK.update(at=time.time(), base=base, res=res)
+    return res
+
+
+DNS_HELP = ("Create the DNS record for that name: with a Cloudflare Tunnel add a **Public Hostname** `{host}` → "
+            "`http://localhost:%d`; if the domain's DNS is not on Cloudflare, add a **CNAME** `{host}` → "
+            "`<TUNNEL-ID>.cfargotunnel.com` at your DNS provider. Then `/admin webterm` shows ✅." % WEB_PORT)
+
+
+async def make_link(owner_id: int, vps: Dict[str, Any], bot_name: str) -> Tuple[str, str]:
+    """Returns (url, note). If the configured console domain does not resolve (browser would show
+    ERR_NAME_NOT_RESOLVED) the link falls back to http://<server-ip>:<port> and the note says why."""
+    chk = await check_base_url()
+    if not chk["dns"]:
+        fb = f"http://{resolve_server_ip()}:{WEB_PORT}"
+        note = (f"⚠️ `{chk['host']}` does not resolve in DNS, so this link uses the server address instead "
+                f"({'private — only works on the same network/VPN' if is_private_ip(resolve_server_ip()) else 'public'}). "
+                f"Admins: {DNS_HELP.format(host=chk['host'])}")
+        return create_link(owner_id, vps, bot_name, base=fb), note
+    note = link_hint()
+    if chk["http"] not in (None, 200):
+        note = (note + "\n" if note else "") + f"⚠️ {chk['error']}"
+    return create_link(owner_id, vps, bot_name), note
 
 
 def _purge() -> None:
