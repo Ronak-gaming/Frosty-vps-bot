@@ -67,7 +67,17 @@ TEMPLATE_PATH = BASE_DIR / "terminal.html"
 WEB_BIND = _env("WEB_BIND", "0.0.0.0")
 WEB_PORT = _env_int("WEB_PORT", _env_int("PAIR_API_PORT", 8765))
 PAIR_API_PORT = WEB_PORT  # backwards compatible name
-WEB_BASE_URL = _env("WEB_BASE_URL").rstrip("/")  # e.g. https://term.example.com
+def normalize_base_url(raw: str) -> str:
+    """Accept 'term.example.com', 'https://term.example.com/' etc. Bare domains get https://. Empty stays empty."""
+    raw = (raw or "").strip().strip('"').strip("'").rstrip("/")
+    if not raw:
+        return ""
+    if not raw.lower().startswith(("http://", "https://")):
+        raw = "https://" + raw
+    return raw
+
+
+WEB_BASE_URL = normalize_base_url(_env("WEB_BASE_URL"))  # e.g. https://term.example.com
 WEB_TOKEN_TTL = _env_int("WEB_TOKEN_TTL", 600)  # link must be opened within N seconds
 WEB_IDLE_TIMEOUT = _env_int("WEB_IDLE_TIMEOUT", 1800)
 WEB_MAX_SESSION = _env_int("WEB_MAX_SESSION", 4 * 3600)
@@ -164,22 +174,22 @@ def web_base_url_source() -> str:
     """Where the console link base comes from: 'admin' (/admin seturl), 'env' (.env) or 'auto'."""
     try:
         import storage
-        if storage.get_meta("web_base_url"):
+        if normalize_base_url(storage.get_meta("web_base_url") or ""):
             return "admin"
     except Exception:
         pass
-    return "env" if WEB_BASE_URL.startswith("http") else "auto"
+    return "env" if WEB_BASE_URL else "auto"
 
 
 def web_base_url() -> str:
     """Priority: /admin seturl (database)  >  WEB_BASE_URL in .env  >  http://<server ip>:<port>."""
     try:
         import storage
-        override = storage.get_meta("web_base_url")
+        override = normalize_base_url(storage.get_meta("web_base_url") or "")
         if override:
-            return override.rstrip("/")
+            return override
     except Exception:
         pass
-    if WEB_BASE_URL.startswith("http"):
+    if WEB_BASE_URL:
         return WEB_BASE_URL
     return f"http://{resolve_server_ip()}:{WEB_PORT}"
