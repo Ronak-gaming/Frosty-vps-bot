@@ -263,6 +263,8 @@ class UserCog(commands.Cog, name="VPS"):
                 if not ok:
                     return await ctx.send(f"❌ Could not start the container: `{msg}`", ephemeral=True)
             url, note = await webterm.make_link(ctx.author.id, v, self.bot.user.name)
+            if not url:
+                return await ctx.send(note, ephemeral=True)
             return await ctx.send(f"🖥️ **Web console for `{v['container_name']}`** — [open terminal]({url})\n"
                                   f"Single-use, expires in 10 minutes.\n{note}", ephemeral=True)
         ok, res = await du.get_sshx(v["node"], v["container_name"])
@@ -380,9 +382,8 @@ class AdminCog(commands.Cog, name="Admin"):
     @is_admin_check()
     @app_commands.describe(url="e.g. https://term.example.com (Cloudflare Tunnel -> http://localhost:8765)")
     async def seturl(self, ctx: commands.Context, url: Optional[str] = None):
-        url = (url or "").strip().rstrip("/")
-        if url and not url.startswith(("http://", "https://")):
-            return await ctx.send("❌ URL must start with `http://` or `https://`.", ephemeral=True)
+        from config import normalize_base_url
+        url = normalize_base_url(url or "")
         storage.set_meta("web_base_url", url)
         await ctx.send(f"✅ Console links now use `{web_base_url()}`." if url else f"♻️ Reset. Console links now use `{web_base_url()}`.", ephemeral=True)
 
