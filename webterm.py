@@ -81,20 +81,27 @@ DNS_HELP = ("Create the DNS record for that name: with a Cloudflare Tunnel add a
             "`<TUNNEL-ID>.cfargotunnel.com` at your DNS provider. Then `/admin webterm` shows ✅." % WEB_PORT)
 
 
-async def make_link(owner_id: int, vps: Dict[str, Any], bot_name: str) -> Tuple[str, str]:
-    """Returns (url, note). If the configured console domain does not resolve (browser would show
-    ERR_NAME_NOT_RESOLVED) the link falls back to http://<server-ip>:<port> and the note says why."""
+async def make_link(owner_id: int, vps: Dict[str, Any], bot_name: str) -> Tuple[Optional[str], str]:
+    """Returns (url, note). A configured console domain (/admin seturl or WEB_BASE_URL) is ALWAYS used, even
+    if the bot host's own DNS check fails (the check only adds a warning). With no domain and a private
+    server IP, no dead private link is handed out: url is None and the note tells the user what to do."""
+    from config import web_base_url_source
+    configured = web_base_url_source() != "auto"
+    if not configured:
+        ip = resolve_server_ip()
+        if is_private_ip(ip):
+            return None, ("⚠️ The web console is not available yet: this server only has a private IP "
+                          f"(`{ip}`). Ask an admin to set the console domain with `/admin seturl https://your-domain` "
+                          "(Cloudflare Tunnel → `http://localhost:%d`)." % WEB_PORT)
+        return create_link(owner_id, vps, bot_name), ""
     chk = await check_base_url()
+    notes = []
     if not chk["dns"]:
-        fb = f"http://{resolve_server_ip()}:{WEB_PORT}"
-        note = (f"⚠️ `{chk['host']}` does not resolve in DNS, so this link uses the server address instead "
-                f"({'private — only works on the same network/VPN' if is_private_ip(resolve_server_ip()) else 'public'}). "
-                f"Admins: {DNS_HELP.format(host=chk['host'])}")
-        return create_link(owner_id, vps, bot_name, base=fb), note
-    note = link_hint()
-    if chk["http"] not in (None, 200):
-        note = (note + "\n" if note else "") + f"⚠️ {chk['error']}"
-    return create_link(owner_id, vps, bot_name), note
+        notes.append(f"⚠️ `{chk['host']}` does not resolve from the bot host. If the link does not open, admins: "
+                     f"{DNS_HELP.format(host=chk['host'])}")
+    elif chk["http"] not in (None, 200):
+        notes.append(f"⚠️ {chk['error']}")
+    return create_link(owner_id, vps, bot_name), "\n".join(notes)
 
 
 def _purge() -> None:
