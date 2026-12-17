@@ -307,6 +307,7 @@ def help_pages(bot_name: str, admin: bool) -> Dict[str, discord.Embed]:
         e = emb("🛡️ Administrator Suite", "", GOLD)
         e.add_field(name="`/admin create <user> [ram] [cpu] [disk]`", value="Deploy a VPS for a user without charging credits.", inline=False)
         e.add_field(name="`/admin resize <name> <ram> <cpu> <disk>`", value="Resize any VPS to custom values, free, files kept.", inline=False)
+        e.add_field(name="`/admin enabledocker <name>`", value="Turn on Docker inside an existing VPS (needs Sysbox or DOCKER_IN_VPS=privileged).", inline=False)
         e.add_field(name="`/admin vpslist` · `/admin deletevps <name>`", value="See and remove any VPS.", inline=False)
         e.add_field(name="`/admin credits <add|remove|set> <user> <amount>`", value="Manage wallets.", inline=False)
         e.add_field(name="`/admin addadmin` · `/admin removeadmin`", value="Owner only.", inline=False)
