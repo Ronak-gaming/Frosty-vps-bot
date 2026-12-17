@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import storage
 from config import (
-    AUTO_UPGRADE, DEPLOY_TIMEOUT, ENABLE_SSHX, OS_IMAGES, PORT_RANGE,
+    AUTO_UPGRADE, DEPLOY_TIMEOUT, DOCKER_IN_VPS, ENABLE_SSHX, OS_IMAGES, PORT_RANGE,
     SSH_KEY_PATH, SSH_PUB_KEY_PATH, ssh_exposed,
 )
 
@@ -252,6 +252,86 @@ echo "FETCH_TOOL=$FETCH_TOOL"
 """
 
 
+# ── Docker inside the VPS ────────────────────────────────────────────────
+DOCKER_OFF_MSG = ("Docker-in-VPS is off on this node. Best fix: install Sysbox on the node (safe, no privileges). "
+                  "Quick fix: put DOCKER_IN_VPS=privileged in the bot's .env and restart (trusted users only — a privileged "
+                  "container can take over the host).")
+
+DOCKER_SETUP_SCRIPT = r"""set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y >/dev/null 2>&1 || true
+apt-get install -y --no-install-recommends docker.io iptables ca-certificates >/dev/null
+(apt-get install -y --no-install-recommends docker-compose-v2 >/dev/null 2>&1 || apt-get install -y --no-install-recommends docker-compose >/dev/null 2>&1 || true)
+# dockerd inside a container needs the legacy iptables backend
+update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
+update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+touch /usr/local/bin/frosty-init
+if ! grep -q frosty-dockerd /usr/local/bin/frosty-init; then
+cat >> /usr/local/bin/frosty-init <<'EOF_DOCKERINIT'
+# frosty-dockerd: start the nested Docker daemon
+if command -v dockerd >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null 2>&1; then
+  # cgroup v2: move our processes into a sub-cgroup so dockerd can manage the root cgroup
+  if [ -f /sys/fs/cgroup/cgroup.controllers ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+    mkdir -p /sys/fs/cgroup/init 2>/dev/null
+    xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
+    sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+  fi
+  rm -f /var/run/docker.pid
+  nohup dockerd > /var/log/dockerd.log 2>&1 &
+fi
+EOF_DOCKERINIT
+fi
+/usr/local/bin/frosty-init
+"""
+
+
+async def pick_docker_mode(node_name: str) -> str:
+    """'sysbox' | 'privileged' | 'off' for new containers on this node (see DOCKER_IN_VPS)."""
+    mode = DOCKER_IN_VPS
+    if mode in ("off", "0", "false", "no", ""):
+        return "off"
+    if mode == "privileged":
+        return "privileged"
+    if mode in ("auto", "sysbox"):
+        rc, out, _ = await run(node_name, ["docker", "info", "--format", "{{json .Runtimes}}"], timeout=20)
+        if rc == 0 and "sysbox-runc" in out:
+            return "sysbox"
+        if mode == "auto":
+            return "privileged"  # auto: Sysbox if installed, otherwise privileged so Docker always works
+    return "off"
+
+
+def docker_run_args(mode: str) -> List[str]:
+    if mode == "sysbox":
+        return ["--runtime=sysbox-runc"]
+    if mode == "privileged":
+        return ["--privileged", "-v", "/var/lib/docker"]  # volume so nested overlay2 works (rm -v cleans it up)
+    return []
+
+
+async def wait_docker(node: str, name: str, secs: int = 25) -> bool:
+    rc, _, _ = await run(node, ["docker", "exec", name, "bash", "-c",
+                                f"for i in $(seq 1 {secs}); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"],
+                         timeout=secs + 20)
+    return rc == 0
+
+
+async def install_docker_inside(node: str, name: str, progress=None) -> Tuple[bool, str]:
+    if progress:
+        try:
+            await progress("🐳 Installing Docker inside the VPS…")
+        except Exception:
+            pass
+    rc, out, err = await run(node, ["docker", "exec", "-i", name, "bash", "-s"], timeout=DEPLOY_TIMEOUT, stdin=DOCKER_SETUP_SCRIPT)
+    if rc != 0:
+        return False, f"Docker install failed: {(err or out)[-300:]}"
+    if not await wait_docker(node, name):
+        _, log_tail, _ = await run(node, ["docker", "exec", name, "bash", "-c", "tail -n 5 /var/log/dockerd.log 2>&1"], timeout=15)
+        return False, f"Docker installed but the daemon did not start: {clean_text(log_tail)[-300:]}"
+    return True, ""
+
+
+
 async def _ensure_image(node_name: str, image: str) -> Tuple[bool, str]:
     rc, _, _ = await run(node_name, ["docker", "image", "inspect", image], timeout=20)
     if rc == 0:
@@ -298,6 +378,7 @@ async def create_vps(node_name: str, owner_id: int, ram_gb: int, cores: int, dis
     host_cpus = int(nproc) if nproc.isdigit() else 1
     use_cpus = max(1, min(cores, host_cpus))
 
+    dmode = await pick_docker_mode(node_name)
     root_pass = gen_password()
     container = f"vps-{owner_id}-{secrets.token_hex(2)}"
     boot = "[ -x /usr/local/bin/frosty-init ] && /usr/local/bin/frosty-init; exec sleep infinity"
@@ -322,6 +403,7 @@ async def create_vps(node_name: str, owner_id: int, ram_gb: int, cores: int, dis
             "-p", f"{bind_prefix}{ssh_port}:22", "--restart", "unless-stopped",
             "--label", "frosty.vps=1", "--label", f"frosty.owner={owner_id}",
         ]
+        argv += docker_run_args(dmode)
         if disk_enforced:
             argv += ["--storage-opt", f"size={disk_gb}g"]
         argv += [image, "bash", "-c", boot]
@@ -358,6 +440,10 @@ async def create_vps(node_name: str, owner_id: int, ram_gb: int, cores: int, dis
     if rc != 0:
         await run(node_name, ["docker", "rm", "-f", "-v", container], timeout=30)
         return False, {}, f"Provisioning failed: {(err or out)[-400:]}"
+    docker_line = "off (admin has not enabled it on this node)"
+    if dmode != "off":
+        ok_d, derr = await install_docker_inside(node_name, container, progress)
+        docker_line = f"ready ({dmode})" if ok_d else f"FAILED - {derr[:120]}"
     m = re.search(r"FETCH_TOOL=(\S*)", out)
     fetch_tool = (m.group(1) if m else "") or "built-in"
 
@@ -372,6 +458,7 @@ async def create_vps(node_name: str, owner_id: int, ram_gb: int, cores: int, dis
         f"Disk:      {disk_gb} GB",
         "Shell:     bash",
         f"Fetch:     {fetch_tool} (auto-runs on web console, SSH and SSHX)",
+        f"Docker:    {docker_line}",
     ]))
     if not disk_enforced:
         fetch += f"\n(note: {disk_gb}GB disk quota not enforced on this host's filesystem)"
@@ -415,11 +502,12 @@ async def power(node: str, name: str, action: str) -> Tuple[bool, str]:
     return rc == 0, out if rc == 0 else (err or out or "failed")
 
 
-async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int, progress=None) -> Tuple[bool, str]:
-    """Change RAM / CPU / disk of an existing VPS without losing its files.
-    RAM + CPU: live `docker update` (no restart). Disk: Docker cannot change a quota live, so the container is
-    committed to an image and re-created under the same name + SSH port (files, users, installed packages survive;
-    running processes restart). On any failure the old container is put back."""
+async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int, progress=None,
+                     enable_docker: bool = False) -> Tuple[bool, str]:
+    """Change RAM / CPU / disk of an existing VPS without losing its files (and optionally turn on Docker-in-VPS).
+    RAM + CPU: live `docker update` (no restart). Disk quota / Docker mode cannot change live, so then the container
+    is committed to an image and re-created under the same name + SSH port (files, users, packages and the nested
+    Docker data survive; running processes restart). On any failure the old container is put back."""
     node, name = vps["node"], vps["container_name"]
 
     async def step(msg: str):
@@ -439,7 +527,20 @@ async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int,
 
     _, sopt, _ = await run(node, ["docker", "inspect", "-f", "{{.HostConfig.StorageOpt}}", name], timeout=15)
     disk_enforced = "size" in sopt
-    recreate = disk_enforced and int(vps["disk_gb"]) != int(disk_gb)
+    _, flags, _ = await run(node, ["docker", "inspect", "-f",
+                                   "{{.HostConfig.Privileged}}|{{.HostConfig.Runtime}}|{{range .Mounts}}{{.Destination}};{{end}}|"
+                                   "{{range $p,$c := .HostConfig.PortBindings}}{{(index $c 0).HostIp}}{{end}}", name], timeout=15)
+    parts = (flags.strip().splitlines() or [""])[-1].split("|") + ["", "", "", ""]
+    cur_priv, cur_runtime, mounts, hostip = parts[0] == "true", parts[1], parts[2], parts[3].strip()
+    has_docker_mode = cur_priv or cur_runtime.startswith("sysbox")
+
+    add_mode: Optional[str] = None
+    if enable_docker and not has_docker_mode:
+        add_mode = await pick_docker_mode(node)
+        if add_mode == "off":
+            return False, DOCKER_OFF_MSG
+
+    recreate = (disk_enforced and int(vps["disk_gb"]) != int(disk_gb)) or add_mode is not None
 
     if not recreate:
         await step("⚙️ Applying new RAM / CPU limits live…")
@@ -449,16 +550,14 @@ async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int,
             return False, (err or "docker update failed")[-400:]
     else:
         was_running = status == "running"
-        _, hostip, _ = await run(node, ["docker", "inspect", "-f",
-                                        "{{range $p,$c := .HostConfig.PortBindings}}{{(index $c 0).HostIp}}{{end}}", name], timeout=15)
-        bind_prefix = f"{hostip.strip()}:" if hostip.strip() else ""
+        bind_prefix = f"{hostip}:" if hostip else ""
         old_name = f"{name}-old"
         tmp_img = f"frosty-resize/{name}:{int(time.time())}"
         await step("💾 Saving the VPS filesystem (can take a few minutes for big disks)…")
         rc, _, err = await run(node, ["docker", "commit", name, tmp_img], timeout=DEPLOY_TIMEOUT)
         if rc != 0:
             return False, f"Could not snapshot the VPS: {err[-300:]}"
-        await step("🔁 Re-creating the VPS with the new size…")
+        await step("🔁 Re-creating the VPS…")
         await run(node, ["docker", "stop", "-t", "10", name], timeout=60)
         rc, _, err = await run(node, ["docker", "rename", name, old_name], timeout=20)
         if rc != 0:
@@ -466,14 +565,28 @@ async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int,
             await run(node, ["docker", "rmi", tmp_img], timeout=60)
             return False, f"Could not prepare the swap: {err[-300:]}"
         boot = "[ -x /usr/local/bin/frosty-init ] && /usr/local/bin/frosty-init; exec sleep infinity"
+        extra: List[str] = []
+        if cur_runtime.startswith("sysbox"):
+            extra += [f"--runtime={cur_runtime}"]
+        elif add_mode == "sysbox":
+            extra += ["--runtime=sysbox-runc"]
+        if cur_priv or add_mode == "privileged":
+            extra += ["--privileged"]
+        reuse_volume = "/var/lib/docker" in mounts
+        if reuse_volume:
+            extra += ["--volumes-from", old_name]  # keeps images/containers of the nested Docker
+        elif add_mode == "privileged":
+            extra += ["-v", "/var/lib/docker"]
         argv = [
             "docker", "run", "-d", "--name", name, "--hostname", name.replace("_", "-")[:63],
             "--memory", f"{ram_gb}g", "--memory-swap", f"{ram_gb}g", "--cpus", str(use_cpus),
             "--pids-limit", "4096", "--dns", "1.1.1.1", "--dns", "8.8.8.8",
             "-p", f"{bind_prefix}{int(vps['ssh_port'])}:22", "--restart", "unless-stopped",
-            "--label", "frosty.vps=1", "--label", f"frosty.owner={vps['owner_id']}",
-            "--storage-opt", f"size={disk_gb}g", tmp_img, "bash", "-c", boot,
+            "--label", "frosty.vps=1", "--label", f"frosty.owner={vps['owner_id']}", *extra,
         ]
+        if disk_enforced:
+            argv += ["--storage-opt", f"size={disk_gb}g"]
+        argv += [tmp_img, "bash", "-c", boot]
         rc, _, err = await run(node, argv, timeout=120)
         if rc != 0:  # roll back: old container comes back untouched
             await run(node, ["docker", "rm", "-f", name], timeout=30)
@@ -483,10 +596,16 @@ async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int,
                 await run(node, ["docker", "exec", name, "/usr/local/bin/frosty-init"], timeout=15)
             await run(node, ["docker", "rmi", tmp_img], timeout=60)
             return False, f"Re-create failed (your old VPS was restored): {err[-300:]}"
-        await run(node, ["docker", "rm", "-f", "-v", old_name], timeout=60)
-        if not was_running:
+        # keep the nested-docker volume (it now belongs to the new container) -> no -v when it was reused
+        await run(node, ["docker", "rm", "-f", *([] if reuse_volume else ["-v"]), old_name], timeout=60)
+        if not was_running and not enable_docker:
             await run(node, ["docker", "stop", name], timeout=30)
 
+    if enable_docker:
+        await run(node, ["docker", "start", name], timeout=30)
+        ok, err = await install_docker_inside(node, name, progress)
+        if not ok:
+            return False, err
     if await container_status(node, name) == "running":
         await run(node, ["docker", "exec", name, "bash", "-c", 'printf "%s\\n" "$1" > /etc/apex-plan', "_", plan_text], timeout=15)
     return True, ""
