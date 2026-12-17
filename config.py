@@ -97,6 +97,10 @@ MAX_VPS_PER_USER = _env_int("MAX_VPS_PER_USER", 3)
 PORT_RANGE = (_env_int("PORT_RANGE_START", 20000), _env_int("PORT_RANGE_END", 40000))
 AUTO_UPGRADE = _env_bool("AUTO_UPGRADE", True)  # apt upgrade after create
 ENABLE_SSHX = _env_bool("ENABLE_SSHX", True)
+# Docker inside VPS containers: auto (Sysbox if installed on the node, else privileged) | sysbox | privileged | off
+# Set DOCKER_IN_VPS=off to disable.
+# "privileged" works everywhere but a privileged container can take over the host: trusted users only!
+DOCKER_IN_VPS = _env("DOCKER_IN_VPS", "auto").lower()
 SSH_DISPLAY = _env("SSH_DISPLAY", "auto").lower()  # auto | always | never
 DEPLOY_TIMEOUT = _env_int("DEPLOY_TIMEOUT", 900)
 DAILY_CREDITS = _env_int("DAILY_CREDITS", 25)  # 0 disables /daily
