@@ -46,6 +46,7 @@ ACTIONS = {
     "stats": ("Stats", discord.ButtonStyle.secondary, "📈", 0),
     "console": ("Web Console", discord.ButtonStyle.success, "🖥️", 1),
     "sshx": ("SSHX", discord.ButtonStyle.secondary, "⚡", 1),
+    "resize": ("Resize", discord.ButtonStyle.primary, "📐", 1),
     "info": ("Details", discord.ButtonStyle.secondary, "💻", 2),
     "passwd": ("Reset Password", discord.ButtonStyle.secondary, "🔑", 2),
     "delete": ("Delete", discord.ButtonStyle.danger, "🗑️", 2),
@@ -83,6 +84,16 @@ class VPSButton(discord.ui.DynamicItem[discord.ui.Button], template=r"vps:(?P<ac
 
         if act == "info":
             return await interaction.response.send_message(embed=vps_embed(v, show_password=True), ephemeral=True)
+        if act == "resize":
+            from config import upgrade_options
+            opts = upgrade_options(v)
+            if not opts:
+                return await interaction.response.send_message(
+                    "📐 You're already on the biggest plan. Ask an admin for a custom size.", ephemeral=True)
+            return await interaction.response.send_message(
+                f"📐 **Resize `{name}`** — currently `{v['ram_gb']}GB / {v['cores']} vCPU / {v['disk_gb']}GB`.\n"
+                "Pick a bigger plan (you pay only the price difference, your files are kept):",
+                view=ResizeView(interaction.user.id, v, opts), ephemeral=True)
         if act == "delete":
             return await interaction.response.send_message(
                 f"⚠️ Permanently delete **{name}** and all its data? This cannot be undone.",
@@ -159,6 +170,41 @@ class ConfirmDeleteView(discord.ui.View):
         self.stop()
 
 
+class ResizeView(discord.ui.View):
+    def __init__(self, user_id: int, vps: Dict, opts: Dict):
+        super().__init__(timeout=120)
+        self.user_id, self.vps, self.opts = user_id, vps, opts
+        sel = discord.ui.Select(
+            placeholder="📐 Choose the new plan…",
+            options=[discord.SelectOption(label=f"{k} — {o['ram']}GB / {o['cpu']} vCPU / {o['disk']}GB", value=k,
+                                          description=f"Costs {o['cost']} credits", emoji="📐") for k, o in opts.items()])
+        sel.callback = self._picked
+        self.sel = sel
+        self.add_item(sel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.user_id
+
+    async def _picked(self, interaction: discord.Interaction):
+        key = self.sel.values[0]
+        o = self.opts[key]
+        if storage.get_credits(interaction.user.id) < o["cost"]:
+            return await interaction.response.edit_message(content=f"❌ Needs `{o['cost']}` credits.", view=None)
+        await interaction.response.edit_message(content=f"⚙️ Resizing to **{key}**… ⏳", view=None)
+
+        async def progress(msg: str):
+            await interaction.edit_original_response(content=f"⚙️ Resizing to **{key}**\n{msg}")
+
+        v = storage.get_vps(self.vps["container_name"]) or self.vps
+        ok, err = await interaction.client.do_resize(v, o["ram"], o["cpu"], o["disk"], interaction.user.id, o["cost"], key, progress)
+        if ok:
+            await interaction.edit_original_response(
+                content=f"✅ **{v['container_name']}** is now **{key}** ({o['ram']}GB / {o['cpu']} vCPU / {o['disk']}GB). Files intact.")
+        else:
+            await interaction.edit_original_response(content=f"❌ Resize failed{' (credits refunded)' if o['cost'] else ''}:\n```{err[-900:]}```")
+        self.stop()
+
+
 # ── deploy wizard ────────────────────────────────────────────────────────
 class _OwnedView(discord.ui.View):
     def __init__(self, author_id: int, timeout: float = 120):
@@ -217,7 +263,7 @@ def help_pages(bot_name: str, admin: bool) -> Dict[str, discord.Embed]:
 
     pages: Dict[str, discord.Embed] = {}
     e = emb(f"❄ {bot_name} — Getting Started",
-            "Deploy **Ubuntu 22.04–26.04** and **Debian 11–13** containers with SSH, a **browser terminal**, "
+            "Deploy **Ubuntu 22.04–26.04**, **Debian 11–13** and **Kali Linux** containers with SSH, a **browser terminal**, "
             "SSHX and one-click controls.\n\n"
             "**Quick start**\n"
             "1️⃣ `/daily` or ask an admin for credits\n"
@@ -228,10 +274,11 @@ def help_pages(bot_name: str, admin: bool) -> Dict[str, discord.Embed]:
     pages["start"] = e
 
     e = emb("🖥️ VPS & Terminal", "", PURPLE)
-    e.add_field(name="`/myvps`", value="Your VPS list with a persistent control panel: Start, Stop, Restart, Stats, Web Console, SSHX, Details, Reset Password (public-IP nodes), Delete. Private-IP nodes hide raw SSH and use Web Console / SSHX only.", inline=False)
+    e.add_field(name="`/myvps`", value="Your VPS list with a persistent control panel: Start, Stop, Restart, Stats, Web Console, SSHX, Resize, Details, Reset Password (public-IP nodes), Delete. Private-IP nodes hide raw SSH and use Web Console / SSHX only.", inline=False)
     e.add_field(name="`/console [vps]`", value="Open a **web terminal** link (single-use, 10 min). Uses `docker exec`, so it works for private IPs, NAT and closed SSH ports.", inline=False)
     e.add_field(name="`/sshx [vps]`", value="Alternative shareable terminal session.", inline=False)
     e.add_field(name="`/buy <plan>`", value="Buy and deploy a VPS (pick OS and node).", inline=False)
+    e.add_field(name="`/resize <plan> [vps]`", value="Upgrade to a bigger plan, pay only the difference. Files are kept.", inline=False)
     pages["vps"] = e
 
     e = emb("💎 Economy", "", GREEN)
@@ -259,6 +306,7 @@ def help_pages(bot_name: str, admin: bool) -> Dict[str, discord.Embed]:
 
         e = emb("🛡️ Administrator Suite", "", GOLD)
         e.add_field(name="`/admin create <user> [ram] [cpu] [disk]`", value="Deploy a VPS for a user without charging credits.", inline=False)
+        e.add_field(name="`/admin resize <name> <ram> <cpu> <disk>`", value="Resize any VPS to custom values, free, files kept.", inline=False)
         e.add_field(name="`/admin vpslist` · `/admin deletevps <name>`", value="See and remove any VPS.", inline=False)
         e.add_field(name="`/admin credits <add|remove|set> <user> <amount>`", value="Manage wallets.", inline=False)
         e.add_field(name="`/admin addadmin` · `/admin removeadmin`", value="Owner only.", inline=False)
