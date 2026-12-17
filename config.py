@@ -108,6 +108,7 @@ OS_IMAGES = {
     "debian-11": {"label": "Debian 11 (Bullseye)", "image": "debian:11"},
     "debian-12": {"label": "Debian 12 (Bookworm)", "image": "debian:12"},
     "debian-13": {"label": "Debian 13 (Trixie)", "image": "debian:13"},
+    "kali-rolling": {"label": "Kali Linux (Rolling)", "image": "kalilinux/kali-rolling"},
 }
 
 VPS_PLANS = {
@@ -116,6 +117,26 @@ VPS_PLANS = {
     "Pro": {"ram": 8, "cpu": 4, "disk": 60, "price": 400},
     "Ultra": {"ram": 16, "cpu": 6, "disk": 120, "price": 800},
 }
+
+def current_plan_price(ram: int, cores: int, disk: int) -> int:
+    """Price of the biggest plan that fits inside these resources (0 if smaller than every plan / custom)."""
+    best = 0
+    for p in VPS_PLANS.values():
+        if p["ram"] <= ram and p["cpu"] <= cores and p["disk"] <= disk:
+            best = max(best, p["price"])
+    return best
+
+
+def upgrade_options(v: dict) -> dict:
+    """Plans a user may upgrade this VPS to (nothing smaller in any dimension), with the price difference."""
+    cur = current_plan_price(v["ram_gb"], v["cores"], v["disk_gb"])
+    out = {}
+    for name, p in VPS_PLANS.items():
+        if p["ram"] >= v["ram_gb"] and p["cpu"] >= v["cores"] and p["disk"] >= v["disk_gb"] \
+                and (p["ram"], p["cpu"], p["disk"]) != (v["ram_gb"], v["cores"], v["disk_gb"]):
+            out[name] = {**p, "cost": max(0, p["price"] - cur)}
+    return out
+
 
 # ── Network helpers ──────────────────────────────────────────────────────
 def is_private_ip(ip: str) -> bool:
