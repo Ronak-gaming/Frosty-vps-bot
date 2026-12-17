@@ -18,7 +18,7 @@ import webterm
 from config import (
     BOT_BRAND, BOT_VERSION, COMMAND_PREFIX, DAILY_CREDITS, DISCORD_BOT_TOKEN, ENABLE_MESSAGE_CONTENT,
     MAIN_ADMIN_ID, MAX_VPS_PER_USER, OS_IMAGES, SYNC_GUILD_ID, VPS_PLANS, WEB_PORT, is_private_ip,
-    resolve_server_ip, web_base_url, web_base_url_source,
+    resolve_server_ip, upgrade_options, web_base_url, web_base_url_source,
 )
 
 log = logging.getLogger("apex")
@@ -42,6 +42,29 @@ class ApexBot(commands.Bot):
         self.deploying: set = set()
         self.web_runner = None
         self.web_error: Optional[str] = None
+
+    async def do_resize(self, v: Dict, ram: int, cores: int, disk: int, payer_id: int = 0, cost: int = 0,
+                        label: str = "custom", progress=None):
+        """Charge (optional), resize, refund on failure. Returns (ok, error_text)."""
+        owner = int(v["owner_id"])
+        if owner in self.deploying:
+            return False, "⏳ A deploy or resize is already running for this user."
+        if cost and storage.change_credits(payer_id, -cost, f"resize:{v['container_name']}:{label}") is None:
+            return False, "❌ Not enough credits."
+        self.deploying.add(owner)
+        try:
+            ok, err = await du.resize_vps(v, ram, cores, disk, progress)
+        except Exception as e:
+            log.exception("resize crashed")
+            ok, err = False, f"Internal error: {e}"
+        finally:
+            self.deploying.discard(owner)
+        if not ok:
+            if cost:
+                storage.change_credits(payer_id, cost, f"refund:resize:{label}", allow_negative=True)
+            return False, err
+        storage.update_vps(v["container_name"], ram_gb=ram, cores=cores, disk_gb=disk)
+        return True, ""
 
     async def setup_hook(self):
         storage.get_nodes()
@@ -242,6 +265,29 @@ class UserCog(commands.Cog, name="VPS"):
         await ctx.send(f"🐧 Choose an OS for your **{key}** VPS (`{p['ram']}GB / {p['cpu']} vCPU / {p['disk']}GB`):",
                        view=views.OSSelectView(ctx.author.id, on_os), ephemeral=True)
 
+    @commands.hybrid_command(name="resize", description="Upgrade your VPS to a bigger plan (keeps all your files)")
+    @app_commands.describe(plan="New plan (you pay only the price difference)", vps="Which VPS (if you have several)")
+    @app_commands.choices(plan=[app_commands.Choice(name=f"{k} — {v['ram']}GB/{v['cpu']}vCPU/{v['disk']}GB", value=k) for k, v in VPS_PLANS.items()])
+    @app_commands.autocomplete(vps=vps_autocomplete)
+    async def resize(self, ctx: commands.Context, plan: str, vps: Optional[str] = None):
+        v = await resolve_vps(ctx, vps)
+        if not v:
+            return
+        key = next((k for k in VPS_PLANS if k.lower() == plan.lower()), None)
+        opts = upgrade_options(v)
+        if not key or key not in opts:
+            return await ctx.send("❌ You can only upgrade to a bigger plan (nothing smaller). See `/plans`. "
+                                  "For a custom size ask an admin.", ephemeral=True)
+        o = opts[key]
+        if storage.get_credits(ctx.author.id) < o["cost"]:
+            return await ctx.send(f"❌ Upgrade costs `{o['cost']}` credits — you have `{storage.get_credits(ctx.author.id)}`.", ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        ok, err = await self.bot.do_resize(v, o["ram"], o["cpu"], o["disk"], ctx.author.id, o["cost"], key)
+        if ok:
+            await ctx.send(f"✅ `{v['container_name']}` is now **{key}** ({o['ram']}GB / {o['cpu']} vCPU / {o['disk']}GB). Your files are intact.", ephemeral=True)
+        else:
+            await ctx.send(f"❌ Resize failed{' (credits refunded)' if o['cost'] else ''}:\n```{err[-900:]}```", ephemeral=True)
+
     @commands.hybrid_command(name="myvps", aliases=["vps"], description="Your VPS and control panel")
     async def myvps(self, ctx: commands.Context):
         mine = storage.get_user_vps(ctx.author.id)
@@ -318,7 +364,7 @@ class AdminCog(commands.Cog, name="Admin"):
     @commands.hybrid_group(name="admin", description="Administrator tools", invoke_without_command=True)
     @is_admin_check()
     async def admin(self, ctx: commands.Context):
-        await ctx.send("Use a subcommand: `create`, `vpslist`, `deletevps`, `credits`, `webterm`, `seturl`, `sync`, `addadmin`, `removeadmin`.", ephemeral=True)
+        await ctx.send("Use a subcommand: `create`, `resize`, `vpslist`, `deletevps`, `credits`, `webterm`, `seturl`, `sync`, `addadmin`, `removeadmin`.", ephemeral=True)
 
     @admin.command(name="create", description="Deploy a VPS for a user (free)")
     @is_admin_check()
@@ -329,6 +375,19 @@ class AdminCog(commands.Cog, name="Admin"):
                 await deploy(self.bot, i2, user, ram, cpu, disk, os_key, node, 0, "Admin VPS")
             await i.response.edit_message(content=f"🛰️ **{OS_IMAGES[os_key]['label']}** — choose a node:", view=views.NodeSelectView(ctx.author.id, on_node))
         await ctx.send(f"🐧 OS for {user.mention}'s VPS (`{ram}GB / {cpu} vCPU / {disk}GB`):", view=views.OSSelectView(ctx.author.id, on_os), ephemeral=True)
+
+    @admin.command(name="resize", description="Resize any VPS to custom RAM/CPU/disk (free, keeps files)")
+    @is_admin_check()
+    @app_commands.autocomplete(name=vps_autocomplete)
+    async def resize_cmd(self, ctx: commands.Context, name: str, ram: app_commands.Range[int, 1, 128],
+                         cpu: app_commands.Range[int, 1, 64], disk: app_commands.Range[int, 1, 2000]):
+        v = storage.get_vps(name)
+        if not v:
+            return await ctx.send("❌ Not found.", ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        ok, err = await self.bot.do_resize(v, ram, cpu, disk, 0, 0, "admin")
+        await ctx.send(f"✅ `{name}` resized to {ram}GB / {cpu} vCPU / {disk}GB." if ok
+                       else f"❌ Resize failed:\n```{err[-900:]}```", ephemeral=True)
 
     @admin.command(name="vpslist", description="List every VPS")
     @is_admin_check()
