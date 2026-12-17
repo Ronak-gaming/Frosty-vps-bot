@@ -44,7 +44,7 @@ class ApexBot(commands.Bot):
         self.web_error: Optional[str] = None
 
     async def do_resize(self, v: Dict, ram: int, cores: int, disk: int, payer_id: int = 0, cost: int = 0,
-                        label: str = "custom", progress=None):
+                        label: str = "custom", progress=None, enable_docker: bool = False):
         """Charge (optional), resize, refund on failure. Returns (ok, error_text)."""
         owner = int(v["owner_id"])
         if owner in self.deploying:
@@ -53,7 +53,7 @@ class ApexBot(commands.Bot):
             return False, "❌ Not enough credits."
         self.deploying.add(owner)
         try:
-            ok, err = await du.resize_vps(v, ram, cores, disk, progress)
+            ok, err = await du.resize_vps(v, ram, cores, disk, progress, enable_docker)
         except Exception as e:
             log.exception("resize crashed")
             ok, err = False, f"Internal error: {e}"
@@ -364,7 +364,7 @@ class AdminCog(commands.Cog, name="Admin"):
     @commands.hybrid_group(name="admin", description="Administrator tools", invoke_without_command=True)
     @is_admin_check()
     async def admin(self, ctx: commands.Context):
-        await ctx.send("Use a subcommand: `create`, `resize`, `vpslist`, `deletevps`, `credits`, `webterm`, `seturl`, `sync`, `addadmin`, `removeadmin`.", ephemeral=True)
+        await ctx.send("Use a subcommand: `create`, `resize`, `enabledocker`, `vpslist`, `deletevps`, `credits`, `webterm`, `seturl`, `sync`, `addadmin`, `removeadmin`.", ephemeral=True)
 
     @admin.command(name="create", description="Deploy a VPS for a user (free)")
     @is_admin_check()
@@ -388,6 +388,18 @@ class AdminCog(commands.Cog, name="Admin"):
         ok, err = await self.bot.do_resize(v, ram, cpu, disk, 0, 0, "admin")
         await ctx.send(f"✅ `{name}` resized to {ram}GB / {cpu} vCPU / {disk}GB." if ok
                        else f"❌ Resize failed:\n```{err[-900:]}```", ephemeral=True)
+
+    @admin.command(name="enabledocker", description="Turn on Docker inside an existing VPS (keeps files)")
+    @is_admin_check()
+    @app_commands.autocomplete(name=vps_autocomplete)
+    async def enabledocker(self, ctx: commands.Context, name: str):
+        v = storage.get_vps(name)
+        if not v:
+            return await ctx.send("❌ Not found.", ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        ok, err = await self.bot.do_resize(v, v["ram_gb"], v["cores"], v["disk_gb"], 0, 0, "docker", None, True)
+        await ctx.send(f"✅ Docker is ready inside `{name}` (`docker run hello-world`)." if ok
+                       else f"❌ Could not enable Docker:\n```{err[-900:]}```", ephemeral=True)
 
     @admin.command(name="vpslist", description="List every VPS")
     @is_admin_check()
