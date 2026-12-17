@@ -7,6 +7,7 @@ import re
 import secrets
 import shlex
 import string
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import storage
@@ -256,7 +257,8 @@ async def _ensure_image(node_name: str, image: str) -> Tuple[bool, str]:
     if rc == 0:
         return True, ""
     last = ""
-    for src in (image, f"mirror.gcr.io/library/{image}", f"docker.m.daocloud.io/library/{image}"):
+    prefix = "" if "/" in image else "library/"  # official images live under library/, user images (kali) do not
+    for src in (image, f"mirror.gcr.io/{prefix}{image}", f"docker.m.daocloud.io/{prefix}{image}"):
         rc, _, err = await run(node_name, ["docker", "pull", src], timeout=600)
         if rc == 0:
             if src != image:
@@ -402,12 +404,92 @@ async def power(node: str, name: str, action: str) -> Tuple[bool, str]:
     if action not in ("start", "stop", "restart", "delete"):
         return False, "Invalid action"
     if action == "delete":
+        _, img, _ = await run(node, ["docker", "inspect", "-f", "{{.Config.Image}}", name], timeout=15)
         rc, out, err = await run(node, ["docker", "rm", "-f", "-v", name], timeout=60)
+        if rc == 0 and img.startswith("frosty-resize/"):
+            await run(node, ["docker", "rmi", img], timeout=60)  # image left behind by a disk resize
     else:
         rc, out, err = await run(node, ["docker", action, name], timeout=60)
         if rc == 0 and action in ("start", "restart"):
             await run(node, ["docker", "exec", name, "/usr/local/bin/frosty-init"], timeout=15)
     return rc == 0, out if rc == 0 else (err or out or "failed")
+
+
+async def resize_vps(vps: Dict[str, Any], ram_gb: int, cores: int, disk_gb: int, progress=None) -> Tuple[bool, str]:
+    """Change RAM / CPU / disk of an existing VPS without losing its files.
+    RAM + CPU: live `docker update` (no restart). Disk: Docker cannot change a quota live, so the container is
+    committed to an image and re-created under the same name + SSH port (files, users, installed packages survive;
+    running processes restart). On any failure the old container is put back."""
+    node, name = vps["node"], vps["container_name"]
+
+    async def step(msg: str):
+        if progress:
+            try:
+                await progress(msg)
+            except Exception:
+                pass
+
+    status = await container_status(node, name)
+    if status == "missing":
+        return False, "Container no longer exists on the node."
+    _, nproc, _ = await run(node, ["nproc"], timeout=10)
+    host_cpus = int(nproc) if nproc.isdigit() else 1
+    use_cpus = max(1, min(cores, host_cpus))
+    plan_text = f"{ram_gb} GB RAM · {cores} vCPU · {disk_gb} GB disk"
+
+    _, sopt, _ = await run(node, ["docker", "inspect", "-f", "{{.HostConfig.StorageOpt}}", name], timeout=15)
+    disk_enforced = "size" in sopt
+    recreate = disk_enforced and int(vps["disk_gb"]) != int(disk_gb)
+
+    if not recreate:
+        await step("⚙️ Applying new RAM / CPU limits live…")
+        rc, _, err = await run(node, ["docker", "update", "--memory", f"{ram_gb}g", "--memory-swap", f"{ram_gb}g",
+                                      "--cpus", str(use_cpus), name], timeout=60)
+        if rc != 0:
+            return False, (err or "docker update failed")[-400:]
+    else:
+        was_running = status == "running"
+        _, hostip, _ = await run(node, ["docker", "inspect", "-f",
+                                        "{{range $p,$c := .HostConfig.PortBindings}}{{(index $c 0).HostIp}}{{end}}", name], timeout=15)
+        bind_prefix = f"{hostip.strip()}:" if hostip.strip() else ""
+        old_name = f"{name}-old"
+        tmp_img = f"frosty-resize/{name}:{int(time.time())}"
+        await step("💾 Saving the VPS filesystem (can take a few minutes for big disks)…")
+        rc, _, err = await run(node, ["docker", "commit", name, tmp_img], timeout=DEPLOY_TIMEOUT)
+        if rc != 0:
+            return False, f"Could not snapshot the VPS: {err[-300:]}"
+        await step("🔁 Re-creating the VPS with the new size…")
+        await run(node, ["docker", "stop", "-t", "10", name], timeout=60)
+        rc, _, err = await run(node, ["docker", "rename", name, old_name], timeout=20)
+        if rc != 0:
+            await run(node, ["docker", "start", name], timeout=30)
+            await run(node, ["docker", "rmi", tmp_img], timeout=60)
+            return False, f"Could not prepare the swap: {err[-300:]}"
+        boot = "[ -x /usr/local/bin/frosty-init ] && /usr/local/bin/frosty-init; exec sleep infinity"
+        argv = [
+            "docker", "run", "-d", "--name", name, "--hostname", name.replace("_", "-")[:63],
+            "--memory", f"{ram_gb}g", "--memory-swap", f"{ram_gb}g", "--cpus", str(use_cpus),
+            "--pids-limit", "4096", "--dns", "1.1.1.1", "--dns", "8.8.8.8",
+            "-p", f"{bind_prefix}{int(vps['ssh_port'])}:22", "--restart", "unless-stopped",
+            "--label", "frosty.vps=1", "--label", f"frosty.owner={vps['owner_id']}",
+            "--storage-opt", f"size={disk_gb}g", tmp_img, "bash", "-c", boot,
+        ]
+        rc, _, err = await run(node, argv, timeout=120)
+        if rc != 0:  # roll back: old container comes back untouched
+            await run(node, ["docker", "rm", "-f", name], timeout=30)
+            await run(node, ["docker", "rename", old_name, name], timeout=20)
+            if was_running:
+                await run(node, ["docker", "start", name], timeout=30)
+                await run(node, ["docker", "exec", name, "/usr/local/bin/frosty-init"], timeout=15)
+            await run(node, ["docker", "rmi", tmp_img], timeout=60)
+            return False, f"Re-create failed (your old VPS was restored): {err[-300:]}"
+        await run(node, ["docker", "rm", "-f", "-v", old_name], timeout=60)
+        if not was_running:
+            await run(node, ["docker", "stop", name], timeout=30)
+
+    if await container_status(node, name) == "running":
+        await run(node, ["docker", "exec", name, "bash", "-c", 'printf "%s\\n" "$1" > /etc/apex-plan', "_", plan_text], timeout=15)
+    return True, ""
 
 
 async def reset_password(node: str, name: str) -> Tuple[bool, str]:
