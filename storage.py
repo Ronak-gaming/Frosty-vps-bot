@@ -241,7 +241,7 @@ def get_all_vps() -> List[Dict[str, Any]]:
 
 
 def update_vps(container_name: str, **fields: Any) -> None:
-    allowed = {"root_password", "ip", "ssh_port", "node", "fetch_output"}
+    allowed = {"root_password", "ip", "ssh_port", "node", "fetch_output", "ram_gb", "cores", "disk_gb"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if sets:
         _x(f"UPDATE vps SET {', '.join(k + '=?' for k in sets)} WHERE container_name=?",
