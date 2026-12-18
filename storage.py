@@ -377,6 +377,11 @@ def inv_breakdown(guild_id: int, inviter_id: int) -> Dict[str, int]:
             "total": max(0, int(r["valid"]) + bonus)}
 
 
+def inv_bonus(user_id: int) -> int:
+    a = _q("SELECT delta FROM invite_adjust WHERE user_id=?", (str(user_id),))
+    return int(a[0]["delta"]) if a else 0
+
+
 def inv_count(guild_id: int, inviter_id: int) -> int:
     return inv_breakdown(guild_id, inviter_id)["total"]
 
