@@ -238,7 +238,7 @@ done
 # keep the stock motd/last-login noise out of the way of the fetch output
 touch /root/.hushlogin
 
-{sshx}printf 'root:%s\\n' {shlex.quote(root_pass)} | chpasswd
+{sshx}echo 'root:'{shlex.quote(root_pass)} | chpasswd
 sed -i '1i PermitRootLogin yes\\nPasswordAuthentication yes' /etc/ssh/sshd_config
 cat > /usr/local/bin/frosty-init <<'EOF_INIT'
 #!/bin/bash
