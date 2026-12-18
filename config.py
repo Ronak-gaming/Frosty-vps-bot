@@ -92,6 +92,36 @@ TUNNEL_USER = _env("TUNNEL_USER", "frostytunnel")
 TUNNEL_HOME = _env("TUNNEL_HOME")  # empty = the real home of TUNNEL_USER (tests may override)
 TUNNEL_PORT_RANGE = (_env_int("TUNNEL_PORT_START", 41000), _env_int("TUNNEL_PORT_END", 41999))
 
+# ── Free VPS (ticket -> invites -> vouch -> auto-create) ─────────────────
+# Needs in the Discord Developer Portal -> Bot: "Server Members Intent" + "Message Content Intent" ON,
+# and the bot needs "Manage Server" (to read invite uses) in your server.
+FREE_VPS_ENABLED = _env_bool("FREE_VPS_ENABLED", True)          # false = whole feature + invite tracking off
+TICKET_CHANNEL_PREFIX = _env("TICKET_CHANNEL_PREFIX", "ticket-")  # "free vps" only works in channels named like this...
+TICKET_CATEGORY_ID = _env_int("TICKET_CATEGORY_ID", 0)          # ...or inside this category (0 = unused)
+VOUCH_CHANNEL_ID = _env_int("VOUCH_CHANNEL_ID", 0)              # where users must post their vouch (REQUIRED)
+MINIMUM_VOUCH_LENGTH = _env_int("MINIMUM_VOUCH_LENGTH", 10)     # characters, blocks empty / "." vouches
+VOUCH_HISTORY_LIMIT = _env_int("VOUCH_HISTORY_LIMIT", 300)      # how many recent vouch-channel messages to scan
+FREE_VPS_NODE = _env("FREE_VPS_NODE")                           # node name for free VPS (empty = primary node)
+INVITE_MIN_ACCOUNT_AGE_DAYS = _env_int("INVITE_MIN_ACCOUNT_AGE_DAYS", 3)  # invited accounts younger than this don't count (0 = off)
+
+# Minimum valid invites -> VPS specs (RAM GB, vCPU, disk GB). EDIT FREELY. Disk of the 2 and 3 invite tiers is a placeholder.
+INVITE_TIERS = {
+    2: {"ram": 6,  "cpu": 2, "disk": 20},
+    3: {"ram": 12, "cpu": 3, "disk": 30},
+    4: {"ram": 16, "cpu": 4, "disk": 40},
+    6: {"ram": 24, "cpu": 6, "disk": 60},
+}
+
+
+def free_tier_for(invites: int):
+    """(min_invites, spec) of the best tier reached, or None."""
+    best = None
+    for need in sorted(INVITE_TIERS):
+        if invites >= need:
+            best = need
+    return (best, INVITE_TIERS[best]) if best is not None else None
+
+
 # ── Provisioning ─────────────────────────────────────────────────────────
 MAX_VPS_PER_USER = _env_int("MAX_VPS_PER_USER", 3)
 PORT_RANGE = (_env_int("PORT_RANGE_START", 20000), _env_int("PORT_RANGE_END", 40000))
