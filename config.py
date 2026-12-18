@@ -104,6 +104,16 @@ VOUCH_HISTORY_LIMIT = _env_int("VOUCH_HISTORY_LIMIT", 300)      # how many recen
 FREE_VPS_NODE = _env("FREE_VPS_NODE")                           # node name for free VPS (empty = primary node)
 INVITE_MIN_ACCOUNT_AGE_DAYS = _env_int("INVITE_MIN_ACCOUNT_AGE_DAYS", 3)  # invited accounts younger than this don't count (0 = off)
 
+# Where invite counts come from:
+#   falcon  = read the answer of the Falcon bot's "-i" command in the ticket (counts OLD invites too). DEFAULT.
+#   builtin = this bot's own tracker (only counts joins after it was installed; needs Server Members Intent + Manage Server)
+INVITE_SOURCE = _env("INVITE_SOURCE", "falcon").lower()
+FALCON_BOT_ID = _env_int("FALCON_BOT_ID", 0)        # Falcon's user ID (right-click Falcon -> Copy User ID). 0 = match a bot named "Falcon"
+FALCON_COMMAND = _env("FALCON_COMMAND", "-i")        # what the user types in the ticket
+FALCON_INVITE_REGEX = _env("FALCON_INVITE_REGEX")    # optional: regex with ONE capture group = the number, if auto-reading fails
+FALCON_WAIT_SECONDS = _env_int("FALCON_WAIT_SECONDS", 180)  # how long the bot waits for the user to run -i
+FREE_VPS_ONLY_IF_NO_VPS = _env_bool("FREE_VPS_ONLY_IF_NO_VPS", True)  # users who already own a VPS cannot claim (admins exempt)
+
 # Minimum valid invites -> VPS specs (RAM GB, vCPU, disk GB). EDIT FREELY. Disk of the 2 and 3 invite tiers is a placeholder.
 INVITE_TIERS = {
     2: {"ram": 6,  "cpu": 2, "disk": 20},
