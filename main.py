@@ -17,7 +17,7 @@ import storage
 import views
 import webterm
 from config import (
-    FREE_VPS_ENABLED,
+    FREE_VPS_ENABLED, INVITE_SOURCE,
     BOT_BRAND, BOT_VERSION, COMMAND_PREFIX, DAILY_CREDITS, DISCORD_BOT_TOKEN, ENABLE_MESSAGE_CONTENT,
     MAIN_ADMIN_ID, MAX_VPS_PER_USER, OS_IMAGES, SYNC_GUILD_ID, VPS_PLANS, WEB_PORT, is_private_ip,
     resolve_server_ip, upgrade_options, web_base_url, web_base_url_source,
@@ -38,8 +38,8 @@ class ApexBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = ENABLE_MESSAGE_CONTENT or FREE_VPS_ENABLED  # free-vps trigger reads messages
-        if FREE_VPS_ENABLED:
-            intents.members = True  # invite tracking (join/leave)
+        if FREE_VPS_ENABLED and INVITE_SOURCE == "builtin":
+            intents.members = True  # own invite tracking (join/leave); not needed when reading Falcon's -i
         super().__init__(
             command_prefix=commands.when_mentioned_or(COMMAND_PREFIX), intents=intents, help_command=None,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
@@ -88,7 +88,8 @@ class ApexBot(commands.Bot):
         await self.add_cog(AdminCog(self))
         await self.add_cog(NodeCog(self))
         if FREE_VPS_ENABLED:
-            await self.add_cog(freevps.InviteTracker(self))
+            if INVITE_SOURCE == "builtin":
+                await self.add_cog(freevps.InviteTracker(self))
             await self.add_cog(freevps.FreeVpsCog(self))
         if SYNC_GUILD_ID:
             guild = discord.Object(id=SYNC_GUILD_ID)
