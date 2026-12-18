@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple
@@ -19,7 +20,8 @@ import docker_utils as du
 import storage
 import views
 from config import (
-    FREE_VPS_NODE, INVITE_MIN_ACCOUNT_AGE_DAYS, INVITE_TIERS, MAX_VPS_PER_USER, MINIMUM_VOUCH_LENGTH, OS_IMAGES,
+    FALCON_BOT_ID, FALCON_COMMAND, FALCON_INVITE_REGEX, FALCON_WAIT_SECONDS, FREE_VPS_NODE, FREE_VPS_ONLY_IF_NO_VPS,
+    INVITE_MIN_ACCOUNT_AGE_DAYS, INVITE_SOURCE, INVITE_TIERS, MAX_VPS_PER_USER, MINIMUM_VOUCH_LENGTH, OS_IMAGES,
     TICKET_CATEGORY_ID, TICKET_CHANNEL_PREFIX, VOUCH_CHANNEL_ID, VOUCH_HISTORY_LIMIT, free_tier_for,
 )
 
@@ -127,12 +129,54 @@ class InviteTracker(commands.Cog):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+#  Reading the Falcon bot's "-i" answer
+# ══════════════════════════════════════════════════════════════════════════
+_NOISE = re.compile(r"<a?:\w+:\d+>|<@[!&]?\d+>|<#\d+>|<t:\d+(?::\w)?>|https?://\S+")
+_MD = re.compile(r"[*_`~|>]")
+
+
+def message_text(m: discord.Message) -> str:
+    """content + every embed part of a message, as one string."""
+    parts = [m.content or ""]
+    for e in m.embeds:
+        parts += [e.title or "", e.description or "", e.footer.text if e.footer else "", e.author.name if e.author else ""]
+        for f in e.fields:
+            parts += [f.name or "", f.value or ""]
+    return "\n".join(p for p in parts if p)
+
+
+def parse_invite_count(text: str) -> Optional[int]:
+    """Pulls the total invite number out of Falcon's reply. A custom regex (FALCON_INVITE_REGEX) wins."""
+    t = _MD.sub("", _NOISE.sub(" ", text or "")).replace(",", "")
+    if FALCON_INVITE_REGEX:
+        try:
+            m = re.search(FALCON_INVITE_REGEX, t, re.I | re.S)
+            if m:
+                return int(m.group(1))
+        except (re.error, IndexError, ValueError):
+            log.warning("FALCON_INVITE_REGEX is invalid or has no capture group")
+    patterns = (
+        r"\btotal\s*(?:invites?)?\s*[:=\-–—]?\s*(\d+)",   # "Total invites: 7"
+        r"\binvites?\s*[:=\-–—]\s*(\d+)",                 # "Invites: 7"
+        r"(\d+)\s+(?:total\s+)?invites?\b",               # "7 invites"
+        r"\binvites?\s+(\d+)\b",                          # "Invites 7"
+        r"\bhas\s+(?:invited\s+)?(\d+)\b",                # "has invited 7 people"
+        r"\b(?:effective|real|valid|regular)\s*[:=\-–—]?\s*(\d+)",
+    )
+    for pat in patterns:
+        m = re.search(pat, t, re.I)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════════════
 #  Free VPS claim panel (OS dropdown + Verify Vouch button)
 # ══════════════════════════════════════════════════════════════════════════
 class FreeClaimView(views._OwnedView):
-    def __init__(self, cog: "FreeVpsCog", user: discord.abc.User, started_at: float):
+    def __init__(self, cog: "FreeVpsCog", user: discord.abc.User, started_at: float, count: int = 0):
         super().__init__(user.id, timeout=storage.FREE_PENDING_TTL)
-        self.cog, self.user, self.started_at = cog, user, started_at
+        self.cog, self.user, self.started_at, self.count = cog, user, started_at, count
         self.os_key: Optional[str] = None
         self.busy = False
         self.message: Optional[discord.Message] = None
@@ -192,6 +236,9 @@ class FreeVpsCog(commands.Cog):
         self.bot = bot
         self.panels: Dict[int, FreeClaimView] = {}
         self.last_reply: Dict[int, float] = {}
+        self.awaiting: Dict[int, Dict] = {}           # user_id -> {"channel": id, "ts": t}  (waiting for the user to run -i)
+        self.last_cmd: Dict[int, Tuple[int, float]] = {}  # channel_id -> (author_id, ts) of the last exact "-i"
+        self.last_falcon: Dict = {}                   # for /freevps falcontest
 
     # ── helpers ──
     @staticmethod
@@ -205,6 +252,26 @@ class FreeVpsCog(commands.Cog):
     @staticmethod
     def tiers_text() -> str:
         return "\n".join(f"**{n} invites** → {spec_line(s)}" for n, s in sorted(INVITE_TIERS.items()))
+
+    @staticmethod
+    def is_falcon(m: discord.Message) -> bool:
+        if not m.author.bot or m.webhook_id:
+            return False
+        if FALCON_BOT_ID:
+            return m.author.id == FALCON_BOT_ID
+        return m.author.name.lower().startswith("falcon")
+
+    @staticmethod
+    def blocked_by_existing_vps(user: discord.abc.User) -> Optional[str]:
+        """Free VPS is only for people without a VPS (admins exempt so they can test)."""
+        if views.is_admin_id(user.id):
+            return None
+        mine = storage.get_user_vps(user.id)
+        if FREE_VPS_ONLY_IF_NO_VPS and mine:
+            return "❌ You already have a VPS, so you can't claim a free one. The free VPS is only for people who don't have one yet."
+        if len(mine) >= MAX_VPS_PER_USER:
+            return f"❌ You already have the maximum of {MAX_VPS_PER_USER} VPS."
+        return None
 
     async def find_vouch(self, guild: discord.Guild, user_id: int, since: float) -> Optional[discord.Message]:
         """A message by THIS user id in the vouch channel, posted after the claim started, long enough."""
@@ -220,22 +287,33 @@ class FreeVpsCog(commands.Cog):
                 return msg
         return None
 
-    # ── trigger ──
+    # ── message router ──
     @commands.Cog.listener()
     async def on_message(self, m: discord.Message):
-        if m.author.bot or not m.guild or "free vps" not in (m.content or "").lower():
+        if not m.guild:
             return
-        if not self.is_ticket(m.channel):
-            return  # completely ignored outside ticket channels
-        now = time.time()
-        if now - self.last_reply.get(m.author.id, 0) < 15:  # anti-spam
-            return
-        self.last_reply[m.author.id] = now
         try:
+            if INVITE_SOURCE == "falcon" and self.is_falcon(m):
+                if self.is_ticket(m.channel):
+                    await self.handle_falcon_reply(m)
+                return
+            if m.author.bot:
+                return
+            text = (m.content or "").strip().lower()
+            if INVITE_SOURCE == "falcon" and text == FALCON_COMMAND.lower() and self.is_ticket(m.channel):
+                self.last_cmd[m.channel.id] = (m.author.id, time.time())  # exact "-i" only: no arguments, so nobody can read another user's count
+                return
+            if "free vps" not in text or not self.is_ticket(m.channel):
+                return  # completely ignored outside ticket channels
+            now = time.time()
+            if now - self.last_reply.get(m.author.id, 0) < 15:  # anti-spam
+                return
+            self.last_reply[m.author.id] = now
             await self.start_claim(m)
         except Exception:
-            log.exception("free vps trigger failed")
+            log.exception("free vps listener failed")
 
+    # ── step 1: trigger ──
     async def start_claim(self, m: discord.Message) -> None:
         user, guild = m.author, m.guild
         if not VOUCH_CHANNEL_ID:
@@ -247,29 +325,86 @@ class FreeVpsCog(commands.Cog):
                                  "It's one free VPS per person.", mention_author=False)
         if claim and claim["status"] == "creating" and time.time() - claim["updated_at"] < storage.FREE_CREATING_TTL:
             return await m.reply("⏳ Your VPS is being created right now — please wait.", mention_author=False)
+        why = self.blocked_by_existing_vps(user)
+        if why:
+            return await m.reply(why, mention_author=False)
+
+        if INVITE_SOURCE == "falcon":
+            self.awaiting[user.id] = {"channel": m.channel.id, "ts": time.time()}
+            return await m.reply(
+                f"🎁 {user.mention} let's check your invites! Please type **`{FALCON_COMMAND}`** in this channel now "
+                f"(just that, nothing else). I'll read Falcon's answer — you have {FALCON_WAIT_SECONDS // 60} minutes.\n\n"
+                f"{self.tiers_text()}", mention_author=False)
 
         count = storage.inv_count(guild.id, user.id)
+        await self.offer(m.channel, user, count, reply_to=m)
+
+    # ── step 1b: Falcon answered ──
+    async def handle_falcon_reply(self, m: discord.Message) -> None:
+        text = message_text(m)
+        if "invit" not in text.lower():
+            return  # not an invite answer
+        parsed = parse_invite_count(text)
+        self.last_falcon = {"channel": m.channel.id, "text": text[:1500], "parsed": parsed, "ts": time.time()}
+        log.info("Falcon reply in %s -> parsed=%s | %r", m.channel, parsed, text[:300])
+
+        # who ran -i? the message Falcon replied to, else the last exact "-i" in this channel
+        uid = None
+        ref = m.reference.resolved if m.reference else None
+        if isinstance(ref, discord.Message) and (ref.content or "").strip().lower() == FALCON_COMMAND.lower():
+            uid = ref.author.id
+        else:
+            lc = self.last_cmd.get(m.channel.id)
+            if lc and time.time() - lc[1] <= 25:
+                uid = lc[0]
+        if uid is None:
+            return
+        aw = self.awaiting.get(uid)
+        if not aw or aw["channel"] != m.channel.id or time.time() - aw["ts"] > FALCON_WAIT_SECONDS:
+            return
+        self.awaiting.pop(uid, None)
+        self.last_cmd.pop(m.channel.id, None)
+        member = m.guild.get_member(uid)
+        if member is None:
+            try:
+                member = await m.guild.fetch_member(uid)
+            except discord.HTTPException:
+                return
+        if parsed is None:
+            return await m.channel.send(
+                f"⚠️ {member.mention} I couldn't read the number from Falcon's answer. Staff can fix this: "
+                "run `/freevps falcontest` (shows what I read) or give you bonus invites with `/freevps addinvites`.")
+        # claim state / VPS may have changed while waiting
+        why = self.blocked_by_existing_vps(member)
+        if why:
+            return await m.channel.send(f"{member.mention} {why}")
+        await self.offer(m.channel, member, parsed + storage.inv_bonus(member.id))
+
+    # ── step 2: tier + panel ──
+    async def offer(self, channel: discord.TextChannel, user: discord.abc.User, count: int,
+                    reply_to: Optional[discord.Message] = None) -> None:
+        async def say(**kw):
+            if reply_to is not None:
+                return await reply_to.reply(mention_author=False, **kw)
+            return await channel.send(**kw)
+
         got = free_tier_for(count)
         if not got:
             lowest = min(INVITE_TIERS)
             e = discord.Embed(title="🎁 Free VPS — not enough invites yet", color=0xE67E22, description=(
-                f"{user.mention} you have **{count}** valid invite(s).\n"
+                f"{user.mention} you have **{count}** invite(s).\n"
                 f"You need **{lowest - count}** more to unlock the first reward ({lowest} invites).\n\n{self.tiers_text()}"))
-            e.set_footer(text="Only people who joined through your invite link and are still in the server count.")
-            return await m.reply(embed=e, mention_author=False)
-
-        if len(storage.get_user_vps(user.id)) >= MAX_VPS_PER_USER and not views.is_admin_id(user.id):
-            return await m.reply(f"❌ You already have the maximum of {MAX_VPS_PER_USER} VPS.", mention_author=False)
+            return await say(embed=e)
 
         need, spec = got
-        state, row = storage.free_claim_start(user.id, m.channel.id, need)
+        state, row = storage.free_claim_start(user.id, channel.id, need)
         if state == "done":
-            return await m.reply("❌ You already claimed your free VPS.", mention_author=False)
+            return await say(content="❌ You already claimed your free VPS.")
         if state == "creating":
-            return await m.reply("⏳ Your VPS is being created right now — please wait.", mention_author=False)
+            return await say(content="⏳ Your VPS is being created right now — please wait.")
         if state == "active" and user.id in self.panels:
-            return await m.reply("⚠️ You already have an active free-VPS session — use the buttons on my earlier message "
-                                 "(it expires after 30 minutes).", mention_author=False)
+            return await say(content="⚠️ You already have an active free-VPS session — use the buttons on my earlier message "
+                                     "(it expires after 30 minutes).")
 
         # "new", or "active" but the panel died with a bot restart -> (re)send the panel, keep the original start time
         old = self.panels.pop(user.id, None)
@@ -284,11 +419,11 @@ class FreeVpsCog(commands.Cog):
             f"2️⃣ Choose your operating system below\n"
             f"3️⃣ Press **Verify Vouch & Create VPS**\n\n{LIFETIME_MSG}"))
         e.set_footer(text="Docker • Shared IPv4 • Full root • Free session expires in 30 minutes")
-        view = FreeClaimView(self, user, started_at)
-        view.message = await m.channel.send(content=user.mention, embed=e, view=view)
+        view = FreeClaimView(self, user, started_at, count)
+        view.message = await channel.send(content=user.mention, embed=e, view=view)
         self.panels[user.id] = view
 
-    # ── verify + create ──
+    # ── step 3+4: verify + create ──
     async def verify_and_create(self, interaction: discord.Interaction, view: FreeClaimView) -> bool:
         """Returns True when a VPS was created (panel stays locked)."""
         user, guild, channel = view.user, interaction.guild, interaction.channel
@@ -311,16 +446,18 @@ class FreeVpsCog(commands.Cog):
             await interaction.followup.send("⏳ Your claim is already being processed (or was completed).", ephemeral=True)
             return False
 
-        # re-check eligibility right before creating (user may have left people since)
-        got = free_tier_for(storage.inv_count(guild.id, user.id))
+        # re-check right before creating
+        count = view.count if INVITE_SOURCE == "falcon" else storage.inv_count(guild.id, user.id)
+        got = free_tier_for(count)
         if not got:
             storage.free_claim_release(user.id)
-            await interaction.followup.send("❌ Your invite count dropped below the first tier. Invite more people and type **free vps** again.", ephemeral=True)
+            await interaction.followup.send("❌ Your invite count is below the first tier. Invite more people and type **free vps** again.", ephemeral=True)
             return False
         need, spec = got
-        if len(storage.get_user_vps(user.id)) >= MAX_VPS_PER_USER and not views.is_admin_id(user.id):
+        why = self.blocked_by_existing_vps(user)
+        if why:
             storage.free_claim_release(user.id)
-            await interaction.followup.send(f"❌ You already have the maximum of {MAX_VPS_PER_USER} VPS.", ephemeral=True)
+            await interaction.followup.send(why, ephemeral=True)
             return False
         if user.id in self.bot.deploying:
             storage.free_claim_release(user.id)
@@ -398,10 +535,16 @@ class FreeVpsCog(commands.Cog):
 
     # ── commands ──
     @commands.guild_only()
-    @commands.hybrid_command(name="invites", description="Show your valid invite count and the VPS reward you have unlocked")
+    @commands.hybrid_command(name="invites", description="Show your invite count and the VPS reward you have unlocked")
     @app_commands.describe(user="Check someone else (default: you)")
     async def invites(self, ctx: commands.Context, user: Optional[discord.Member] = None):
         user = user or ctx.author
+        if INVITE_SOURCE == "falcon":
+            bonus = storage.inv_bonus(user.id)
+            return await ctx.send(
+                f"👥 Invites are read from **Falcon**: open a ticket, say **free vps**, then type `{FALCON_COMMAND}`.\n"
+                + (f"➕ You also have **{bonus:+d}** bonus invite(s) from staff.\n" if bonus else "")
+                + f"\n{self.tiers_text()}", ephemeral=True)
         b = storage.inv_breakdown(ctx.guild.id, user.id)
         got = free_tier_for(b["total"])
         nxt = next((n for n in sorted(INVITE_TIERS) if n > b["total"]), None)
@@ -416,15 +559,15 @@ class FreeVpsCog(commands.Cog):
     @commands.guild_only()
     @commands.hybrid_group(name="freevps", description="Free VPS admin tools")
     async def freevps(self, ctx: commands.Context):
-        await ctx.send("Use `/freevps addinvites` or `/freevps reset`.", ephemeral=True)
+        await ctx.send("Use `/freevps addinvites`, `/freevps reset` or `/freevps falcontest`.", ephemeral=True)
 
     @freevps.command(name="addinvites", description="[Admin] Add or remove bonus invites for a user")
     @app_commands.describe(user="The user", amount="Positive to add, negative to remove")
     async def addinvites(self, ctx: commands.Context, user: discord.Member, amount: int):
         if not views.is_admin_id(ctx.author.id):
             return await ctx.send("❌ Admins only.", ephemeral=True)
-        storage.inv_adjust(user.id, amount)
-        await ctx.send(f"✅ {user.mention} now has **{storage.inv_count(ctx.guild.id, user.id)}** invites.", ephemeral=True)
+        total = storage.inv_adjust(user.id, amount)
+        await ctx.send(f"✅ {user.mention} now has **{total:+d}** bonus invite(s) (added on top of Falcon's count).", ephemeral=True)
 
     @freevps.command(name="reset", description="[Admin] Let a user claim a free VPS again")
     @app_commands.describe(user="The user")
@@ -432,4 +575,16 @@ class FreeVpsCog(commands.Cog):
         if not views.is_admin_id(ctx.author.id):
             return await ctx.send("❌ Admins only.", ephemeral=True)
         self.panels.pop(user.id, None)
+        self.awaiting.pop(user.id, None)
         await ctx.send("✅ Claim reset." if storage.free_claim_reset(user.id) else "ℹ️ That user has no claim.", ephemeral=True)
+
+    @freevps.command(name="falcontest", description="[Admin] Show how I read Falcon's last invite answer")
+    async def falcontest(self, ctx: commands.Context):
+        if not views.is_admin_id(ctx.author.id):
+            return await ctx.send("❌ Admins only.", ephemeral=True)
+        lf = self.last_falcon
+        if not lf:
+            return await ctx.send(f"ℹ️ No Falcon answer seen yet. In a ticket run `{FALCON_COMMAND}` and try again.", ephemeral=True)
+        await ctx.send(f"**Parsed invites:** `{lf['parsed']}`\n**Raw text I read:**\n```{lf['text'][:1500]}```"
+                       "If the number is wrong or `None`, set `FALCON_INVITE_REGEX` in `.env` (one capture group around the number).",
+                       ephemeral=True)
