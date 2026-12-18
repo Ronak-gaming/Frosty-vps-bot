@@ -278,6 +278,7 @@ def help_pages(bot_name: str, admin: bool) -> Dict[str, discord.Embed]:
     e.add_field(name="`/console [vps]`", value="Open a **web terminal** link (single-use, 10 min). Uses `docker exec`, so it works for private IPs, NAT and closed SSH ports.", inline=False)
     e.add_field(name="`/sshx [vps]`", value="Alternative shareable terminal session.", inline=False)
     e.add_field(name="`/buy <plan>`", value="Buy and deploy a VPS (pick OS and node).", inline=False)
+    e.add_field(name="`/invites [user]`", value="See your valid invites and the free VPS reward you unlocked. Say **free vps** in a ticket to claim.", inline=False)
     e.add_field(name="`/resize <plan> [vps]`", value="Upgrade to a bigger plan, pay only the difference. Files are kept.", inline=False)
     pages["vps"] = e
 
@@ -307,6 +308,7 @@ def help_pages(bot_name: str, admin: bool) -> Dict[str, discord.Embed]:
         e = emb("🛡️ Administrator Suite", "", GOLD)
         e.add_field(name="`/admin create <user> [ram] [cpu] [disk]`", value="Deploy a VPS for a user without charging credits.", inline=False)
         e.add_field(name="`/admin resize <name> <ram> <cpu> <disk>`", value="Resize any VPS to custom values, free, files kept.", inline=False)
+        e.add_field(name="`/freevps addinvites <user> <n>` / `/freevps reset <user>`", value="Give bonus invites / let a user claim a free VPS again.", inline=False)
         e.add_field(name="`/admin enabledocker <name>`", value="Turn on Docker inside an existing VPS (needs Sysbox or DOCKER_IN_VPS=privileged).", inline=False)
         e.add_field(name="`/admin vpslist` · `/admin deletevps <name>`", value="See and remove any VPS.", inline=False)
         e.add_field(name="`/admin credits <add|remove|set> <user> <amount>`", value="Manage wallets.", inline=False)
