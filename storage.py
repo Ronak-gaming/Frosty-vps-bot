@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS tx (
     reason TEXT NOT NULL, ts REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS invites (
+    guild_id TEXT NOT NULL, invitee_id TEXT NOT NULL, inviter_id TEXT NOT NULL, code TEXT,
+    joined_at REAL NOT NULL, left INTEGER NOT NULL DEFAULT 0, fake INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, invitee_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invites_inviter ON invites(inviter_id);
+CREATE TABLE IF NOT EXISTS invite_adjust (user_id TEXT PRIMARY KEY, delta INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS free_claims (
+    user_id TEXT PRIMARY KEY, status TEXT NOT NULL, channel_id TEXT, tier INTEGER,
+    started_at REAL NOT NULL, updated_at REAL NOT NULL, vps_name TEXT
+);
 """
 
 
@@ -330,3 +341,90 @@ def claim_daily(user_id: int, amount: int, cooldown: int = 86400) -> Optional[fl
 
 def leaderboard(limit: int = 10) -> List[sqlite3.Row]:
     return _q("SELECT id, credits FROM users ORDER BY credits DESC LIMIT ?", (limit,))
+
+
+# ── invite tracking + free VPS claims ────────────────────────────────────
+def inv_record_join(guild_id: int, invitee_id: int, inviter_id: int, code: str, fake: bool = False) -> None:
+    """First join is attributed to the inviter. A re-join keeps the ORIGINAL row (no double counting)."""
+    g, i = str(guild_id), str(invitee_id)
+    with _tx() as c:
+        if c.execute("SELECT 1 FROM invites WHERE guild_id=? AND invitee_id=?", (g, i)).fetchone():
+            c.execute("UPDATE invites SET left=0 WHERE guild_id=? AND invitee_id=?", (g, i))
+        else:
+            c.execute("INSERT INTO invites(guild_id,invitee_id,inviter_id,code,joined_at,left,fake) VALUES(?,?,?,?,?,0,?)",
+                      (g, i, str(inviter_id), code, time.time(), 1 if fake else 0))
+
+
+def inv_record_leave(guild_id: int, invitee_id: int) -> None:
+    _x("UPDATE invites SET left=1 WHERE guild_id=? AND invitee_id=?", (str(guild_id), str(invitee_id)))
+
+
+def inv_adjust(user_id: int, delta: int) -> int:
+    """Admin bonus/penalty invites (e.g. for invites made before the bot tracked them). Returns the new total."""
+    with _tx() as c:
+        c.execute("INSERT OR IGNORE INTO invite_adjust(user_id,delta) VALUES(?,0)", (str(user_id),))
+        c.execute("UPDATE invite_adjust SET delta=delta+? WHERE user_id=?", (int(delta), str(user_id)))
+        return int(c.execute("SELECT delta FROM invite_adjust WHERE user_id=?", (str(user_id),)).fetchone()["delta"])
+
+
+def inv_breakdown(guild_id: int, inviter_id: int) -> Dict[str, int]:
+    r = _q("SELECT COALESCE(SUM(CASE WHEN left=0 AND fake=0 THEN 1 ELSE 0 END),0) AS valid, "
+           "COALESCE(SUM(left),0) AS left_, COALESCE(SUM(fake),0) AS fake FROM invites WHERE guild_id=? AND inviter_id=?",
+           (str(guild_id), str(inviter_id)))[0]
+    a = _q("SELECT delta FROM invite_adjust WHERE user_id=?", (str(inviter_id),))
+    bonus = int(a[0]["delta"]) if a else 0
+    return {"valid": int(r["valid"]), "left": int(r["left_"]), "fake": int(r["fake"]), "bonus": bonus,
+            "total": max(0, int(r["valid"]) + bonus)}
+
+
+def inv_count(guild_id: int, inviter_id: int) -> int:
+    return inv_breakdown(guild_id, inviter_id)["total"]
+
+
+FREE_PENDING_TTL = 1800     # an unfinished claim session expires after 30 min
+FREE_CREATING_TTL = 3600    # a "creating" lock older than this is considered crashed
+
+
+def free_claim_get(user_id: int) -> Optional[Dict[str, Any]]:
+    r = _q("SELECT * FROM free_claims WHERE user_id=?", (str(user_id),))
+    return dict(r[0]) if r else None
+
+
+def free_claim_start(user_id: int, channel_id: int, tier: int) -> tuple:
+    """Atomic. Returns (state, row): done | creating | active | new."""
+    now = time.time()
+    with _tx() as c:
+        r = c.execute("SELECT * FROM free_claims WHERE user_id=?", (str(user_id),)).fetchone()
+        if r:
+            if r["status"] == "done":
+                return "done", dict(r)
+            if r["status"] == "creating" and now - r["updated_at"] < FREE_CREATING_TTL:
+                return "creating", dict(r)
+            if r["status"] == "pending" and now - r["started_at"] < FREE_PENDING_TTL:
+                return "active", dict(r)
+        c.execute("INSERT OR REPLACE INTO free_claims(user_id,status,channel_id,tier,started_at,updated_at,vps_name) "
+                  "VALUES(?,?,?,?,?,?,NULL)", (str(user_id), "pending", str(channel_id), tier, now, now))
+        return "new", {"user_id": str(user_id), "started_at": now}
+
+
+def free_claim_lock(user_id: int) -> bool:
+    """pending -> creating. Only ONE caller can win, so a double-clicked Verify can never create two VPS."""
+    now = time.time()
+    with _tx() as c:
+        cur = c.execute("UPDATE free_claims SET status='creating', updated_at=? WHERE user_id=? AND "
+                        "(status='pending' OR (status='creating' AND updated_at<?))",
+                        (now, str(user_id), now - FREE_CREATING_TTL))
+        return cur.rowcount == 1
+
+
+def free_claim_release(user_id: int) -> None:
+    _x("UPDATE free_claims SET status='pending', updated_at=? WHERE user_id=? AND status='creating'", (time.time(), str(user_id)))
+
+
+def free_claim_done(user_id: int, vps_name: str) -> None:
+    _x("UPDATE free_claims SET status='done', vps_name=?, updated_at=? WHERE user_id=?", (vps_name, time.time(), str(user_id)))
+
+
+def free_claim_reset(user_id: int) -> bool:
+    with _tx() as c:
+        return c.execute("DELETE FROM free_claims WHERE user_id=?", (str(user_id),)).rowcount > 0
