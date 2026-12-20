@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS free_claims (
     user_id TEXT PRIMARY KEY, status TEXT NOT NULL, channel_id TEXT, tier INTEGER,
     started_at REAL NOT NULL, updated_at REAL NOT NULL, vps_name TEXT
 );
+CREATE TABLE IF NOT EXISTS purge_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, run_id TEXT NOT NULL, admin_id TEXT NOT NULL,
+    command TEXT NOT NULL, container_name TEXT NOT NULL, owner_id TEXT NOT NULL, node TEXT NOT NULL,
+    status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_purge_audit_run ON purge_audit(run_id);
 """
 
 
@@ -261,6 +267,13 @@ def update_vps(container_name: str, **fields: Any) -> None:
 
 def delete_vps(container_name: str) -> None:
     _x("DELETE FROM vps WHERE container_name=?", (container_name,))
+
+
+def audit_add(run_id: str, admin_id: int, command: str, container_name: str, owner_id: str, node: str,
+              status: str, detail: str = "") -> None:
+    """Append-only audit trail for the admin purge commands."""
+    _x("INSERT INTO purge_audit(ts,run_id,admin_id,command,container_name,owner_id,node,status,detail) VALUES(?,?,?,?,?,?,?,?,?)",
+       (time.time(), run_id, str(admin_id), command, container_name, str(owner_id), node, status, (detail or "")[:500]))
 
 
 def used_ports(node: str) -> set:
