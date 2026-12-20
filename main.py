@@ -13,6 +13,7 @@ from discord.ext import commands
 
 import docker_utils as du
 import freevps
+import purge
 import storage
 import views
 import webterm
@@ -372,7 +373,7 @@ class AdminCog(commands.Cog, name="Admin"):
     @commands.hybrid_group(name="admin", description="Administrator tools", invoke_without_command=True)
     @is_admin_check()
     async def admin(self, ctx: commands.Context):
-        await ctx.send("Use a subcommand: `create`, `resize`, `enabledocker`, `vpslist`, `deletevps`, `credits`, `webterm`, `seturl`, `sync`, `addadmin`, `removeadmin`.", ephemeral=True)
+        await ctx.send("Use a subcommand: `create`, `resize`, `enabledocker`, `vpslist`, `deletevps`, `purgeall`, `purgeinactive`, `credits`, `webterm`, `seturl`, `sync`, `addadmin`, `removeadmin`.", ephemeral=True)
 
     @admin.command(name="create", description="Deploy a VPS for a user (free)")
     @is_admin_check()
@@ -409,14 +410,24 @@ class AdminCog(commands.Cog, name="Admin"):
         await ctx.send(f"✅ Docker is ready inside `{name}` (`docker run hello-world`)." if ok
                        else f"❌ Could not enable Docker:\n```{err[-900:]}```", ephemeral=True)
 
-    @admin.command(name="vpslist", description="List every VPS")
+    @admin.command(name="vpslist", description="List every VPS with owner, membership and container status")
     @is_admin_check()
     async def vpslist(self, ctx: commands.Context):
         rows = storage.get_all_vps()
         if not rows:
             return await ctx.send("📭 No VPS deployed.", ephemeral=True)
-        lines = [f"• `{v['container_name']}` — <@{v['owner_id']}> · **{v['node']}** · {v['ram_gb']}GB/{v['cores']}c" for v in rows]
-        await ctx.send(embed=discord.Embed(title=f"📋 All VPS ({len(rows)})", description="\n".join(lines)[:4000], color=views.PURPLE), ephemeral=True)
+        await ctx.defer(ephemeral=True)
+        try:
+            guild, _why = purge.resolve_guild(self.bot, ctx.guild)
+            pages = await purge.build_vpslist_pages(self.bot, guild, rows)
+            view = purge.VpsListView(ctx.author.id, pages) if len(pages) > 1 else None
+            msg = await ctx.send(embed=pages[0], view=view, ephemeral=True) if view else await ctx.send(embed=pages[0], ephemeral=True)
+            if view:
+                view.message = msg
+        except Exception:
+            log.exception("enhanced vpslist failed, falling back to the plain list")
+            lines = [f"• `{v['container_name']}` — <@{v['owner_id']}> (`{v['owner_id']}`) · **{v['node']}** · {v['ram_gb']}GB/{v['cores']}c" for v in rows]
+            await ctx.send(embed=discord.Embed(title=f"📋 All VPS ({len(rows)})", description="\n".join(lines)[:4000], color=views.PURPLE), ephemeral=True)
 
     @admin.command(name="deletevps", description="Delete any VPS")
     @is_admin_check()
@@ -426,6 +437,16 @@ class AdminCog(commands.Cog, name="Admin"):
         if not v:
             return await ctx.send("❌ Not found.", ephemeral=True)
         await ctx.send(f"⚠️ Delete **{name}** (owner <@{v['owner_id']}>)?", view=views.ConfirmDeleteView(ctx.author.id, v), ephemeral=True)
+
+    @admin.command(name="purgeall", description="DANGER: delete EVERY VPS on all nodes (asks for confirmation)")
+    @is_admin_check()
+    async def purgeall(self, ctx: commands.Context):
+        await purge.start_purgeall(self.bot, ctx)
+
+    @admin.command(name="purgeinactive", description="Delete VPS of owners who left the server or deleted their account")
+    @is_admin_check()
+    async def purgeinactive(self, ctx: commands.Context):
+        await purge.start_purgeinactive(self.bot, ctx)
 
     @admin.command(name="credits", description="Add, remove or set a user's credits")
     @is_admin_check()
